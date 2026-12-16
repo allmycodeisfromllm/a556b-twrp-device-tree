@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+    <!-- The TWRP version that patches/ was made for -->
+    <extend-project name="android_bootable_recovery" revision="5c3d206a5eeb3d446bcda8248a405a4b278bab5c" />
+
+    <!-- The minimal manifest leaves this out, but the build needs it -->
+    <project path="external/gflags" name="platform/external/gflags" remote="aosp" />
+</manifest>

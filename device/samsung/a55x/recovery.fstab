@@ -1,0 +1,36 @@
+# Android's own code reads this file too (it looks for /misc), so every line
+# needs all five columns. Names and switches that only TWRP knows are in
+# recovery/root/system/etc/twrp.flags.
+#
+# Partitions that exist twice are written with their suffix _a. There is no
+# "slotselect", so no line in this file can ever point to slot B.
+#
+# /metadata and /data are only the fallback: TWRP reads both lines again from
+# /vendor/etc/fstab.s5e8845. This way it treats /data exactly like the installed
+# system does, encrypted or not.
+
+# <source>                        <mount point>  <type>  <mount options>  <flags>
+
+# Logical partitions in super. TWRP adds the _a itself.
+system                            /system        erofs   ro               wait,logical
+vendor                            /vendor        erofs   ro               wait,logical
+product                           /product       erofs   ro               wait,logical
+odm                               /odm           erofs   ro               wait,logical
+system_dlkm                       /system_dlkm   erofs   ro               wait,logical
+vendor_dlkm                       /vendor_dlkm   erofs   ro               wait,logical
+
+# Images
+/dev/block/by-name/boot_a         /boot          emmc    defaults         defaults
+/dev/block/by-name/init_boot_a    /init_boot     emmc    defaults         defaults
+/dev/block/by-name/vendor_boot_a  /vendor_boot   emmc    defaults         defaults
+/dev/block/by-name/dtbo_a         /dtbo          emmc    defaults         defaults
+/dev/block/by-name/misc           /misc          emmc    defaults         defaults
+
+# File systems
+/dev/block/by-name/cache          /cache         ext4    noatime,nosuid,nodev  wait,formattable
+/dev/block/by-name/metadata       /metadata      f2fs    noatime,nosuid,nodev,discard,sync,fsync_mode=strict,data_flush  wait,formattable
+/dev/block/by-name/userdata       /data          f2fs    noatime,nosuid,nodev,discard,usrquota,grpquota,fsync_mode=nobarrier,reserve_root=32768,resgid=5678  wait,quota,fscompress
+
+# USB drives, found through the USB controller. A fixed name like sdf would be
+# dangerous: sda to sde are the phone's own storage.
+/devices/platform/13200000.usb*   /usb_otg       auto    defaults         voldmanaged=usb:auto,display=USB-OTG

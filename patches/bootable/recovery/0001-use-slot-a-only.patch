@@ -1,0 +1,285 @@
+Use slot A only
+
+Slot B of the phone this build is made for does not boot. In a build without
+AB_OTA_UPDATER, TWRP falls back to the suffix "_b" for every partition that has
+two slots, and it looks for the logical partitions in super without a suffix.
+
+This patch fixes the active slot to A in all places. Nothing can select another
+slot any more, the second round of "flash to both slots" is gone, and zips with
+a payload.bin are refused, because update_engine writes them to the other slot.
+
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 2766b4c..71418e3 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -112,12 +112,6 @@ extern "C" {
+ #endif
+ #endif
+ 
+-#ifdef AB_OTA_UPDATER
+-#include <android/hardware/boot/1.0/IBootControl.h>
+-using android::hardware::boot::V1_0::CommandResult;
+-using android::hardware::boot::V1_0::IBootControl;
+-#endif
+-
+ using android::fs_mgr::DestroyLogicalPartition;
+ using android::fs_mgr::Fstab;
+ using android::fs_mgr::FstabEntry;
+@@ -133,17 +127,8 @@ TWPartitionManager::TWPartitionManager(void) {
+ 	mtp_write_fd = -1;
+ 	uevent_pfd.fd = -1;
+ 	stop_backup.set_value(0);
+-#ifdef AB_OTA_UPDATER
+-	char slot_suffix[PROPERTY_VALUE_MAX];
+-	property_get("ro.boot.slot_suffix", slot_suffix, "error");
+-	if (strcmp(slot_suffix, "error") == 0)
+-		property_get("ro.boot.slot", slot_suffix, "error");
+-	Active_Slot_Display = "";
+-	if (strcmp(slot_suffix, "_a") == 0 || strcmp(slot_suffix, "a") == 0)
+-		Set_Active_Slot("A");
+-	else
+-		Set_Active_Slot("B");
+-#endif
++	// This build only knows slot A. The other slot of this phone does not boot.
++	Active_Slot_Display = "A";
+ }
+ 
+ void TWPartitionManager::Set_Crypto_State() {
+@@ -3286,6 +3271,10 @@ void TWPartitionManager::Remove_Partition_By_Path(string Path) {
+ }
+ 
+ void TWPartitionManager::Override_Active_Slot(const string& Slot) {
++	if (Slot != "A") {
++		LOGERR("This TWRP only uses slot A, ignoring slot '%s'.\n", Slot.c_str());
++		return;
++	}
+ 	LOGINFO("Overriding slot to '%s'\n", Slot.c_str());
+ 	Active_Slot_Display = Slot;
+ 	DataManager::SetValue("tw_active_slot", Slot);
+@@ -3293,41 +3282,12 @@ void TWPartitionManager::Override_Active_Slot(const string& Slot) {
+ }
+ 
+ void TWPartitionManager::Set_Active_Slot(const string& Slot) {
+-	if (Slot != "A" && Slot != "B") {
+-		LOGERR("Set_Active_Slot invalid slot '%s'\n", Slot.c_str());
+-		return;
+-	}
+-	if (Active_Slot_Display == Slot)
+-		return;
+-	LOGINFO("Setting active slot %s\n", Slot.c_str());
+-#ifdef AB_OTA_UPDATER
+-	if (!Active_Slot_Display.empty()) {
+-		android::sp<IBootControl> module = IBootControl::getService();
+-		if (module == nullptr) {
+-			LOGERR("Error getting bootctrl module.\n");
+-		} else {
+-			uint32_t slot_number = 0;
+-			if (Slot == "B")
+-				slot_number = 1;
+-			CommandResult result;
+-			auto ret = module->setActiveBootSlot(slot_number, [&result]
+-					(const CommandResult &cb_result) { result = cb_result; });
+-			if (!ret.isOk() || !result.success)
+-				gui_msg(Msg(msg::kError, "unable_set_boot_slot=Error changing bootloader boot slot to {1}")(Slot));
+-		}
+-		DataManager::SetValue("tw_active_slot", Slot); // Doing this outside of this if block may result in a seg fault because the DataManager may not be ready yet
+-	}
+-#else
+-	LOGERR("Boot slot feature not present\n");
+-#endif
+-	Active_Slot_Display = Slot;
+-	if (Fstab_Processed())
+-		Update_System_Details();
++	// Changing the boot slot is not possible in this build.
++	if (Slot != "A")
++		LOGERR("This TWRP only uses slot A, ignoring slot '%s'.\n", Slot.c_str());
+ }
+ string TWPartitionManager::Get_Active_Slot_Suffix() {
+-	if (Active_Slot_Display == "A")
+-		return "_a";
+-	return "_b";
++	return "_a";
+ }
+ string TWPartitionManager::Get_Active_Slot_Display() {
+ 	return Active_Slot_Display;
+@@ -3558,12 +3518,7 @@ bool TWPartitionManager::Prepare_Super_Volume(TWPartition* twrpPart) {
+ 	Super_Partition_List.push_back(bare_partition_name);
+ 	LOGINFO("Trying to prepare %s from super partition\n", bare_partition_name.c_str());
+ 
+-	std::string blk_device_partition;
+-#ifdef AB_OTA_UPDATER
+-	blk_device_partition = bare_partition_name + PartitionManager.Get_Active_Slot_Suffix();
+-#else
+-	blk_device_partition = bare_partition_name;
+-#endif
++	std::string blk_device_partition = bare_partition_name + PartitionManager.Get_Active_Slot_Suffix();
+ 
+ 	FstabEntry fstabEntry = {
+         .blk_device =  blk_device_partition,
+@@ -3738,9 +3693,7 @@ bool TWPartitionManager::Unmap_Super_Devices() {
+ 		if ((*iter)->Is_Super) {
+ 			TWPartition *part = *iter;
+ 			std::string bare_partition_name = Get_Bare_Partition_Name((*iter)->Get_Mount_Point());
+-			std::string blk_device_partition = bare_partition_name;
+-			if (DataManager::GetStrValue("tw_has_boot_slots") == "1")
+-				blk_device_partition.append(PartitionManager.Get_Active_Slot_Suffix());
++			std::string blk_device_partition = bare_partition_name + PartitionManager.Get_Active_Slot_Suffix();
+ 			(*iter)->UnMount(false);
+ 			LOGINFO("removing dynamic partition: %s\n", blk_device_partition.c_str());
+ 			destroyed = DestroyLogicalPartition(blk_device_partition);
+diff --git a/twrpRepacker.cpp b/twrpRepacker.cpp
+index d6f8ed7..a2f4671 100755
+--- a/twrpRepacker.cpp
++++ b/twrpRepacker.cpp
+@@ -247,100 +247,13 @@ bool twrpRepacker::Repack_Image_And_Flash(const std::string& Target_Image, const
+ 	}
+ 	DataManager::SetProgress(1);
+ 	TWFunc::removeDir(REPACK_ORIG_DIR, false);
+-	if (part->Is_SlotSelect()) {
+-		if (Repack_Options.Type == REPLACE_RAMDISK || Repack_Options.Type == REPLACE_RAMDISK_UNPACKED) {
+-			LOGINFO("Switching slots to flash ramdisk to both partitions\n");
+-			string Current_Slot = PartitionManager.Get_Active_Slot_Display();
+-			if (Current_Slot == "A")
+-				PartitionManager.Override_Active_Slot("B");
+-			else
+-				PartitionManager.Override_Active_Slot("A");
+-			DataManager::SetProgress(.25);
+-			if (!Backup_Image_For_Repack(part, REPACK_ORIG_DIR, Repack_Options.Backup_First, gui_lookup("repack", "Repack")))
+-				return false;
+-			if (TWFunc::copy_file(REPACK_NEW_DIR + ramdisk_cpio, REPACK_ORIG_DIR + ramdisk_cpio, 0644)) {
+-				LOGERR("Failed to copy ramdisk\n");
+-				return false;
+-			}
+-			path = REPACK_ORIG_DIR;
+-			std::string command = "cd " + path + " && /system/bin/magiskboot repack ";
+-
+-			if (original_ramdisk_format != image_ramdisk_format) {
+-				recompress = true;
+-			}
+-			command += path + "boot.img";
+-
+-			if (recompress) {
+-				std::string decompress_cmd = "/system/bin/magiskboot decompress " + orig_compressed_image + " " + copy_compressed_image;
+-				if (TWFunc::Exec_Cmd(decompress_cmd) != 0) {
+-					gui_msg(Msg(msg::kError, "repack_error=Error repacking image."));
+-					return false;
+-				}
+-				std::rename(copy_compressed_image.c_str(), orig_compressed_image.c_str());
+-			}
+-
+-			if (TWFunc::Exec_Cmd(command) != 0) {
+-				gui_msg(Msg(msg::kError, "repack_error=Error repacking image."));
+-				return false;
+-			}
+-			DataManager::SetProgress(.75);
+-			std::string file = "new-boot.img";
+-			DataManager::SetValue("tw_flash_partition", dest_partition + ";");
+-			if (!PartitionManager.Flash_Image(path, file)) {
+-				LOGINFO("Error flashing new image\n");
+-				return false;
+-			}
+-			DataManager::SetProgress(1);
+-			TWFunc::removeDir(REPACK_ORIG_DIR, false);
+-		}
+-	}
+ 	TWFunc::removeDir(REPACK_NEW_DIR, false);
+ 	if (dest_partition == "/boot")
+ 		gui_msg(Msg(msg::kWarning, "repack_overwrite_warning=If device was previously rooted, then root has been overwritten and will need to be reinstalled."));
+-	string Current_Slot = PartitionManager.Get_Active_Slot_Display();
+-	if (Current_Slot == "A")
+-		PartitionManager.Override_Active_Slot("B");
+-	else
+-		PartitionManager.Override_Active_Slot("A");
+ 	return true;
+ }
+ 
+ bool twrpRepacker::Flash_Current_Twrp() {
+-	// A/B with dedicated recovery partition
+-	std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+-	if (slot.empty())
+-		slot = android::base::GetProperty("ro.boot.slot", "");
+-	if (!slot.empty() && PartitionManager.Find_Partition_By_Path("/recovery")) {
+-		std::string root,src, dest;
+-		std::string dest_partition = "/recovery";
+-		root = "/dev/block/bootdevice/by-name" + dest_partition;
+-		if (slot == "_a" || slot == "a") {
+-			src = root + "_a";
+-			dest= root + "_b";
+-		}
+-		else {
+-			src = root + "_b";
+-			dest= root + "_a";
+-		}
+-		PartitionManager.Unlock_Block_Partitions();
+-
+-		// only copy the relevant active slot to the inactive slot, on the basis that the recovery currently running
+-		// in the active slot can simply be copied over to the inactive slot, so that both have the same recovery image
+-		std::string command = "dd bs=1048576 if=" + src + " of=" + dest;
+-		LOGINFO("Command=%s\n", command.c_str());
+-
+-		if (TWFunc::Exec_Cmd(command) != 0) {
+-			LOGERR("Failed to flash the %s image\n", dest_partition.c_str());
+-			return false;
+-		}
+-		else {
+-			gui_print("Finished flashing the %s image\n", dest_partition.c_str());
+-			return true;
+-		}
+-		// if we reach here, something is awry - bale out
+-		return false;
+-	}
+-
+ 	if (!TWFunc::Path_Exists("/ramdisk-files.txt")) {
+ 			LOGERR("can not find ramdisk-files.txt");
+ 			return false;
+diff --git a/twrpinstall/twinstall.cpp b/twrpinstall/twinstall.cpp
+index 6abccea..540f401 100755
+--- a/twrpinstall/twinstall.cpp
++++ b/twrpinstall/twinstall.cpp
+@@ -239,7 +239,7 @@ static int Run_Update_Binary(const char *path, int* wipe_cache, zip_type ztype)
+ }
+ 
+ int TWinstall_zip(const char* path, int* wipe_cache, bool check_for_digest) {
+-	int ret_val, zip_verify = 1, unmount_system = 1, reflashtwrp = 0;
++	int ret_val, zip_verify = 1, unmount_system = 1;
+ 
+ 	gui_msg(Msg("installing_zip=Installing zip file '{1}'")(path));
+ 	if (strlen(path) < 9 || strncmp(path, "/sideload", 9) != 0) {
+@@ -325,33 +325,10 @@ int TWinstall_zip(const char* path, int* wipe_cache, bool check_for_digest) {
+ 		std::string ab_binary_name(AB_OTA);
+ 		ZipEntry64 ab_binary_entry;
+ 		if (FindEntry(Zip, ab_binary_name, &ab_binary_entry) == 0) {
+-			LOGINFO("AB zip\n");
+-			gui_msg(Msg(msg::kHighlight, "flash_ab_inactive=Flashing A/B zip to inactive slot: {1}")(PartitionManager.Get_Active_Slot_Display()=="A"?"B":"A"));
+-			// We need this so backuptool can do its magic
+-			bool system_mount_state = PartitionManager.Is_Mounted_By_Path(PartitionManager.Get_Android_Root_Path());
+-			bool vendor_mount_state = PartitionManager.Is_Mounted_By_Path("/vendor");
+-			PartitionManager.Mount_By_Path(PartitionManager.Get_Android_Root_Path(), false);
+-			PartitionManager.Mount_By_Path("/vendor", false);
+-			TWFunc::copy_file("/system/bin/sh", "/tmp/sh", 0755);
+-			mount("/tmp/sh", "/system/bin/sh", "auto", MS_BIND, NULL);
+-			ret_val = Run_Update_Binary(path, wipe_cache, AB_OTA_ZIP_TYPE);
+-			umount("/system/bin/sh");
+-			unlink("/tmp/sh");
+-			if (!vendor_mount_state)
+-				PartitionManager.UnMount_By_Path("/vendor", false);
+-			if (!system_mount_state)
+-				PartitionManager.UnMount_By_Path(PartitionManager.Get_Android_Root_Path(), false);
+-			if (android::base::GetBoolProperty("ro.virtual_ab.enabled", false)) {
+-				PartitionManager.Unlock_Block_Partitions();
+-				PartitionManager.Prepare_All_Super_Volumes();
+-				gui_warn("mount_vab_partitions=Devices on super may not mount until rebooting recovery.");
+-			}
+-			gui_warn("flash_ab_reboot=To flash additional zips, please reboot recovery to switch to the updated slot.");
+-			DataManager::GetValue(TW_AUTO_REFLASHTWRP_VAR, reflashtwrp);
+-			if (reflashtwrp) {
+-			twrpRepacker repacker;
+-			repacker.Flash_Current_Twrp();
+-			}
++			// update_engine would write this zip to slot B and switch to it.
++			LOGINFO("payload.bin zip refused\n");
++			gui_err("flash_ab_refused=This zip is a payload.bin update. It would be written to slot B, which this TWRP never uses.");
++			ret_val = INSTALL_ERROR;
+ 		} else {
+ 			std::string binary_name("ui.xml");
+ 			ZipEntry64 binary_entry;

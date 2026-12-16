@@ -1,0 +1,19 @@
+# Names, backup and flash switches. Slot A only, and no vbmeta on purpose.
+
+# Images that can be flashed and backed up
+/boot         emmc  /dev/block/by-name/boot_a         flags=display="Boot";backup=1;flashimg
+/init_boot    emmc  /dev/block/by-name/init_boot_a    flags=display="Init Boot";backup=1;flashimg
+/vendor_boot  emmc  /dev/block/by-name/vendor_boot_a  flags=display="Vendor Boot";backup=1;flashimg
+/dtbo         emmc  /dev/block/by-name/dtbo_a         flags=display="DTBO";backup=1;flashimg
+
+# IMEI and calibration data, only backup and restore
+/efs          emmc  /dev/block/by-name/efs            flags=display="EFS";backup=1
+/sec_efs      emmc  /dev/block/by-name/sec_efs        flags=display="SEC EFS";backup=1
+/cpefs        emmc  /dev/block/by-name/cpefs          flags=display="CP EFS";backup=1
+
+# Region files (CSC)
+/prism        ext4  /dev/block/by-name/prism_a        flags=display="Prism";backup=1
+/optics       ext4  /dev/block/by-name/optics_a       flags=display="Optics";backup=1
+
+# SD card
+/external_sd  auto  /dev/block/mmcblk0p1 /dev/block/mmcblk0  flags=display="MicroSD";storage;wipeingui;removable

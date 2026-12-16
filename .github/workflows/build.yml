@@ -1,0 +1,39 @@
+name: Build recovery ramdisk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [device/**, patches/**, scripts/ci/**, .github/workflows/build.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare the runner
+        run: scripts/ci/prepare.sh
+
+      - name: Test the tools
+        run: python3 -m unittest discover tests
+
+      - name: Get the source
+        run: scripts/ci/sync.sh
+
+      - name: Build
+        run: scripts/ci/build.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recovery-ramdisk
+          path: result/
+          if-no-files-found: error

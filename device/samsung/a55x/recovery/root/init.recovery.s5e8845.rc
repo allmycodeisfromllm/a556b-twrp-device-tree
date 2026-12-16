@@ -1,0 +1,10 @@
+# Samsung's own recovery does the same two things.
+on init
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    start watchdogd
+
+# The hardware watchdog resets the phone after 30 seconds. Feed it every 10.
+service watchdogd /system/bin/watchdogd 10 20
+    class core
+    oneshot
+    seclabel u:r:recovery:s0

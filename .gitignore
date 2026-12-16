@@ -1,0 +1,9 @@
+# Source clones, Samsung's files and build results never go into this repository.
+/ref/
+/work/
+/stock/
+/out/
+*.img
+*.tar
+*.lz4
+__pycache__/

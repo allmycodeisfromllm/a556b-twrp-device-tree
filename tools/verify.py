@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Check a TWRP vendor_boot image against Samsung's original.
+
+    tools/verify.py STOCK_VENDOR_BOOT IMAGE
+
+Two questions are answered: is everything that Android uses still byte-identical
+to the original, and does the recovery contain what TWRP needs on this phone?
+"""
+import argparse
+import hashlib
+import re
+import struct
+import sys
+
+import imagelib
+from imagelib import DLKM, PLATFORM, RECOVERY, ImageError
+
+STOCK_SHA256 = "ebabf015c20462cc0dcaa3b304a176ecabea7709e4c85421bc0fa20a8dd3fc9b"  # A556BXXSABYI1
+PARTITION_SIZE = 64 * 1024 * 1024
+
+# What has to be in the recovery, and what it is good for.
+NEEDED = {
+    "start": "init system/bin/init system/bin/ueventd system/bin/recovery system/bin/sh sbin/sh system/bin/linker64 "
+             "sepolicy plat_file_contexts prop.default system/etc/init/hw/init.rc system/etc/ueventd.rc "
+             "init.recovery.service.rc init.recovery.s5e8845.rc system/bin/watchdogd",
+    "screen": "twres/splash.xml twres/ui.xml twres/portrait.xml twres/languages/en.xml",
+    "USB": "init.recovery.usb.rc system/bin/adbd system/bin/minadbd system/lib64/libtwrpmtp-ffs.so",
+    "storage": "system/etc/recovery.fstab system/etc/twrp.flags system/bin/make_f2fs system/bin/sload_f2fs "
+               "system/bin/fsck.f2fs system/bin/mke2fs system/bin/e2fsdroid system/bin/e2fsck system/bin/mkfs.fat "
+               "system/bin/fsck.fat system/bin/mkexfatfs system/bin/fsck.exfat",
+}
+# Commands that install zips for this phone call from a shell script.
+ZIP_COMMANDS = ("basename blockdev cat chmod cut dd echo expr getprop grep head kill mkdir mount readlink rm sed "
+                "sha256sum sleep sync tail test tr umount unzip wc").split()
+# Programs that could write to slot B or select it.
+SLOT_PROGRAMS = "bootctl lptools update_engine update_engine_sideload update_verifier".split()
+
+
+class Report:
+    def __init__(self):
+        self.lines = []
+        self.ok = True
+
+    def check(self, name, problems, detail):
+        """One line per check: what is fine, or every problem below it."""
+        self.ok = self.ok and not problems
+        self.lines.append("FAIL  %s" % name if problems else "PASS  %-17s %s" % (name, detail))
+        self.lines += ["        - " + p for p in problems]
+
+    def text(self):
+        return "\n".join(self.lines + ["", "All checks passed." if self.ok else "At least one check FAILED."])
+
+
+# ---------------------------------------------------------------- the image
+
+def check_image(report, stock, new, image_size):
+    old_header, new_header = bytearray(stock.header), bytearray(new.header)
+    old_header[24:28] = new_header[24:28] = b"\0\0\0\0"     # size of all ramdisks together
+    report.check("header", [] if old_header == new_header and stock.page == new.page else ["differs from stock"],
+                 "same as stock except for the ramdisk size")
+
+    order = [f.entry[8:] for f in stock.fragments] == [f.entry[8:] for f in new.fragments]
+    report.check("fragment table", [] if order else ["names, types or order differ from stock"],
+                 ", ".join(f.label for f in new.fragments))
+    for kind in (PLATFORM, DLKM):
+        a, b = stock.fragment(kind).data, new.fragment(kind).data
+        report.check(imagelib.TYPE_NAMES[kind] + " ramdisk", [] if a == b else ["differs from stock"],
+                     "%d bytes, identical to stock (sha256 %s)" % (len(a), hashlib.sha256(a).hexdigest()[:16]))
+    for name, a, b in (("dtb", stock.dtb, new.dtb), ("bootconfig", stock.bootconfig, new.bootconfig)):
+        report.check(name, [] if a == b else ["differs from stock"],
+                     "%d bytes, identical to stock (sha256 %s)" % (len(a), hashlib.sha256(a).hexdigest()[:16]))
+
+    problems = []
+    if image_size > PARTITION_SIZE:
+        problems.append("%d bytes are too many for the partition" % image_size)
+    report.check("size", problems, "%.1f MiB used of 64 MiB" % (new.content_size / 1048576))
+
+
+# ---------------------------------------------------------------- the recovery
+
+def resolve(tree, path):
+    """Follow links inside the ramdisk. Returns the path of the real entry or None."""
+    for _ in range(20):
+        parts = path.split("/")
+        for i in range(1, len(parts) + 1):
+            node = tree.get("/".join(parts[:i]))
+            if node is None:
+                return None
+            if node.is_link:
+                base = [] if node.target.startswith("/") else parts[:i - 1]
+                path = normalise("/".join(base + [node.target] + parts[i:]))
+                break
+        else:
+            return path
+    return None
+
+
+def normalise(path):
+    out = []
+    for part in path.split("/"):
+        if part == "..":
+            out = out[:-1]
+        elif part not in ("", "."):
+            out.append(part)
+    return "/".join(out)
+
+
+def content(tree, path):
+    real = resolve(tree, path)
+    return tree[real].data if real and tree[real].is_file else b""
+
+
+def command(tree, name):
+    """Where the shell finds a command, or None."""
+    return next((d + name for d in ("sbin/", "system/bin/") if resolve(tree, d + name)), None)
+
+
+def check_overlap(report, recovery, others):
+    """In recovery mode all ramdisks are unpacked over each other."""
+    problems = []
+    for label, tree in others.items():
+        files = {path for path, node in tree.items() if not node.is_dir}
+        folders = set(tree) - files | {path[:i] for path in tree for i, c in enumerate(path) if c == "/"}
+        problems += ["/%s must be a folder, the %s ramdisk puts files there" % (path, label)
+                     for path in sorted(folders & set(recovery)) if not recovery[path].is_dir]
+        problems += ["/%s is also in the %s ramdisk, with other content" % (path, label)
+                     for path in sorted(files & set(recovery)) if recovery[path].data != tree[path].data]
+    report.check("no collisions", problems, "stock modules and firmware stay in place")
+
+
+def check_needed(report, tree):
+    for purpose, paths in NEEDED.items():
+        missing = ["/%s is missing" % p for p in paths.split() if not resolve(tree, p)]
+        report.check(purpose, missing, "%d files found" % len(paths.split()))
+    missing = ["%s is missing" % c for c in ZIP_COMMANDS if not command(tree, c)]
+    report.check("zip commands", missing, "%d commands found" % len(ZIP_COMMANDS))
+
+
+def fstab_lines(text):
+    return [line for line in text.decode().splitlines() if line.strip() and not line.startswith("#")]
+
+
+def check_partitions(report, tree):
+    problems = []
+    fstab = fstab_lines(content(tree, "system/etc/recovery.fstab"))
+    flags = fstab_lines(content(tree, "system/etc/twrp.flags"))
+    mounts = set()
+    for line in fstab:
+        columns = line.split()
+        if len(columns) < 5:
+            problems.append("recovery.fstab: five columns expected: %s" % line)
+            continue
+        mounts.add(columns[1])
+    for mount in ("/misc", "/data", "/metadata", "/cache", "/system", "/vendor"):
+        if mount not in mounts:
+            problems.append("recovery.fstab: no line for %s" % mount)
+    mounts |= {line.split()[0] for line in flags}
+    for mount in ("/boot", "/init_boot", "/vendor_boot", "/dtbo", "/external_sd"):
+        if mount not in mounts:
+            problems.append("no line for %s" % mount)
+    for line in fstab + flags:
+        if re.search(r"_b\b|slotselect", line):
+            problems.append("could reach slot B: %s" % line)
+        if "vbmeta" in line:
+            problems.append("vbmeta is not for this recovery: %s" % line)
+        if re.search(r"/dev/block/sd[a-z]", line):
+            problems.append("fixed sd device, could be the phone's own storage: %s" % line)
+    report.check("partitions", problems, "%d mount points" % len(mounts))
+
+
+def check_slot(report, tree):
+    problems = ["/%s can change the slot" % command(tree, p) for p in SLOT_PROGRAMS if command(tree, p)]
+    problems += ["/%s can change the slot" % p for p in tree if "android.hardware.boot" in p]
+    program = content(tree, "system/bin/recovery")
+    if b"\0_b\0" in program:
+        problems.append("the recovery program knows the suffix _b")
+    if b"This TWRP only uses slot A" not in program:
+        problems.append("the recovery program was built without the slot A patch")
+    report.check("slot A only", problems, "no way to slot B")
+
+
+def check_usb(report, tree):
+    rules = content(tree, "init.recovery.usb.rc").decode()
+    problems = ["init.recovery.usb.rc: %s is missing" % text for text in
+                ("13200000.dwc3", "functions/ffs.mtp", "sys.usb.config=mtp,adb") if text not in rules]
+    properties = content(tree, "prop.default").decode(errors="replace").splitlines()
+    if "ro.debuggable=1" not in properties:
+        problems.append("prop.default: ro.debuggable is not 1, adb would stay off")
+    if "ro.adb.secure=1" in properties:
+        problems.append("prop.default: ro.adb.secure is 1, adb would ask for a permission nobody can give")
+    report.check("USB rules", problems, "adb, sideload and MTP on 13200000.dwc3")
+
+
+def check_data_format(report, tree):
+    properties = content(tree, "prop.default").decode(errors="replace").splitlines()
+    problems = ["prop.default: %s is missing" % p for p in
+                ("external_storage.casefold.enabled=1", "external_storage.projid.enabled=1") if p not in properties]
+    report.check("format /data", problems, "same file system features as Samsung's")
+
+
+def check_touch(report, tree, platform):
+    firmware = "vendor/firmware/tsp/gt9895_a55x.bin"
+    problems = [] if firmware in platform else ["/%s is not in the platform ramdisk" % firmware]
+    folders = re.search(rb"^firmware_directories (.*)$", content(tree, "system/etc/ueventd.rc"), re.M)
+    if not folders or b"/vendor/firmware/" not in folders.group(1).split():
+        problems.append("ueventd does not look for firmware in /vendor/firmware/")
+    report.check("touch firmware", problems, "/" + firmware)
+
+
+def check_services(report, tree):
+    """Every program that an init file wants to run has to exist."""
+    problems, services, started = [], set(), {}
+    files = [p for p in tree if re.fullmatch(r"init\.recovery\..*\.rc|(system|vendor)/etc/init/(hw/)?[^/]*\.rc", p)]
+    for path in files:
+        for line in content(tree, path).decode(errors="replace").splitlines():
+            words = line.split()
+            if len(words) >= 3 and words[0] == "service":
+                services.add(words[1])
+                if not resolve(tree, words[2].lstrip("/")):
+                    problems.append("/%s: %s does not exist (service %s)" % (path, words[2], words[1]))
+            elif len(words) == 2 and words[0] in ("start", "restart"):
+                started[words[1]] = path
+            elif len(words) == 2 and words[0] == "import" and "$" not in words[1]:
+                if not resolve(tree, words[1].lstrip("/")):
+                    problems.append("/%s: %s does not exist" % (path, words[1]))
+    for name, path in started.items():
+        if name not in services:
+            problems.append("/%s starts the unknown service %s" % (path, name))
+    report.check("init files", problems, "%d services" % len(services))
+
+
+def needed_libraries(elf):
+    """DT_NEEDED of a 64-bit ELF file, empty for static programs."""
+    offset, = struct.unpack_from("<Q", elf, 32)
+    size, count = struct.unpack_from("<HH", elf, 54)
+    headers = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * size) for i in range(count)]
+    loads = [(h[3], h[2], h[5]) for h in headers if h[0] == 1]          # address, offset, size in file
+
+    def at(address):
+        return next(o + address - a for a, o, s in loads if a <= address < a + s)
+
+    names, strings = [], None
+    for h in headers:
+        if h[0] != 2:                                                   # PT_DYNAMIC
+            continue
+        for i in range(h[5] // 16):
+            tag, value = struct.unpack_from("<QQ", elf, h[2] + i * 16)
+            if tag == 0:
+                break
+            if tag == 1:
+                names.append(value)
+            elif tag == 5:
+                strings = at(value)
+    return [elf[strings + n:elf.index(b"\0", strings + n)].decode() for n in names]
+
+
+def check_libraries(report, tree):
+    where = ("system/lib64/", "vendor/lib64/", "sbin/")
+    programs = [p for p, n in tree.items() if n.is_file and n.data[:5] == b"\x7fELF\x02"]
+    problems = []
+    for path in sorted(programs):
+        for library in needed_libraries(tree[path].data):
+            if not any(resolve(tree, folder + library) for folder in where):
+                problems.append("/%s needs %s" % (path, library))
+    report.check("libraries", problems, "complete for %d programs and libraries" % len(programs))
+
+
+def check_recovery(report, stock, new):
+    recovery = imagelib.load_ramdisk(new.fragment(RECOVERY).data)
+    others = {f.label: imagelib.load_ramdisk(f.data) for f in stock.fragments if f.type != RECOVERY}
+    check_overlap(report, recovery, others)
+    check_needed(report, recovery)
+    check_partitions(report, recovery)
+    check_slot(report, recovery)
+    check_usb(report, recovery)
+    check_touch(report, recovery, others["platform"])
+    check_data_format(report, recovery)
+    check_services(report, recovery)
+    check_libraries(report, recovery)
+
+
+def run(stock_image, image, stock_sha256=STOCK_SHA256):
+    report = Report()
+    found = hashlib.sha256(stock_image).hexdigest()
+    report.check("original", [] if found == stock_sha256 else ["this is not the vendor_boot of A556BXXSABYI1"],
+                 "vendor_boot of A556BXXSABYI1")
+    try:
+        stock, new = imagelib.parse(stock_image), imagelib.parse(image)
+        check_image(report, stock, new, len(image))
+        check_recovery(report, stock, new)
+    except ImageError as e:
+        report.check("readable", [str(e)])
+    return report
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stock", help="vendor_boot.img of the installed firmware")
+    ap.add_argument("image", help="the image to check")
+    args = ap.parse_args()
+    with open(args.stock, "rb") as f:
+        stock = f.read()
+    with open(args.image, "rb") as f:
+        image = f.read()
+    report = run(stock, image)
+    print(report.text())
+    sys.exit(0 if report.ok else 1)
+
+
+if __name__ == "__main__":
+    main()
