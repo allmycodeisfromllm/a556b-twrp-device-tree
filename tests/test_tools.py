@@ -79,7 +79,8 @@ def good_recovery():
         "system/lib64/libc.so": elf(),
         "system/lib64/libtwrpmtp-ffs.so": elf("libc.so"),
         "system/etc/ueventd.rc": b"firmware_directories /etc/firmware/ /vendor/firmware/\n",
-        "system/etc/init/hw/init.rc": b"import /init.recovery.usb.rc\nservice adbd /system/bin/adbd --root_seclabel=x\n",
+        "system/etc/init/hw/init.rc": b"service adbd /system/bin/adbd --root_seclabel=x\n"
+                                      b"service fastbootd /system/bin/fastbootd\n",
         "init.recovery.service.rc": b"service recovery /system/bin/recovery\n",
         "init.recovery.s5e8845.rc": b"on init\n    start watchdogd\nservice watchdogd /system/bin/watchdogd 10 20\n",
         "init.recovery.usb.rc": b"setprop sys.usb.controller 13200000.dwc3\nmkdir /config/functions/ffs.mtp\n"
@@ -200,11 +201,15 @@ class Verify(unittest.TestCase):
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot_b", b"defaults")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot", b"slotselect")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"vbmeta_a", b"defaults")}), "vbmeta")
-        self.assertFails(build({"system/bin/bootctl": b"x"}), "/system/bin/bootctl can change the slot")
-        self.assertFails(build({"system/lib64/android.hardware.boot@1.2.so": elf()}), "can change the slot")
-        program = good_recovery()["system/bin/recovery"]
-        self.assertFails(build({"system/bin/recovery": program + b"_b\0"}), "knows the suffix _b")
         self.assertFails(build({"system/bin/recovery": elf("libc.so")}), "without the slot A patch")
+
+    def test_programs_that_could_use_slot_b(self):
+        for name in verify.SLOT_PROGRAMS:
+            self.assertFails(build({"system/bin/" + name: b"x"}), "/system/bin/%s could use slot B" % name)
+        self.assertTrue(self.report(build({"system/lib64/android.hardware.boot@1.2.so": elf()})).ok)
+        for path in ("system/bin/android.hardware.boot@1.2-service", "vendor/etc/vintf/android.hardware.boot@1.2.xml",
+                     "system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so"):
+            self.assertFails(build({path: b"x"}), "/%s could change the slot" % path)
 
     def test_partition_lines(self):
         fstab = good_recovery()["system/etc/recovery.fstab"]

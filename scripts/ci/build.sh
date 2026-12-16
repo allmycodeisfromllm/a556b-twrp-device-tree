@@ -12,6 +12,10 @@ mkdir -p "$repo/result"
 for patch in "$repo"/patches/bootable/recovery/*.patch; do
     git -C bootable/recovery apply --verbose "$patch"
 done
+if grep -rn '"_b"' bootable/recovery --include='*.cpp' --include='*.hpp' --include='*.h' --exclude-dir=tests; then
+    echo "error: TWRP's own code still mentions slot B, the patches need an update" >&2
+    exit 1
+fi
 mkdir -p device/samsung
 cp -r "$repo/device/samsung/a55x" device/samsung/
 

@@ -1,0 +1,63 @@
+Include fastboot mode only with TW_INCLUDE_FASTBOOTD
+
+TWRP puts fastbootd into every build with dynamic partitions and offers the
+fastboot mode there, even if TW_INCLUDE_FASTBOOTD is not set. fastbootd could
+write to slot B. Without the switch, there is now no fastbootd and no button,
+and "adb reboot fastboot" starts TWRP normally.
+
+diff --git a/data.cpp b/data.cpp
+index 0078524..1134399 100644
+--- a/data.cpp
++++ b/data.cpp
+@@ -720,7 +720,6 @@ void DataManager::SetDefaultValues()
+ #endif
+ #ifdef PRODUCT_USE_DYNAMIC_PARTITIONS
+ 	printf("PRODUCT_USE_DYNAMIC_PARTITIONS := true\n");
+-	mConst.SetValue(TW_FASTBOOT_MODE, "1");
+ 	mConst.SetValue(TW_IS_SUPER, "1");
+ #else
+ 	mConst.SetValue(TW_IS_SUPER, "0");
+diff --git a/prebuilt/Android.mk b/prebuilt/Android.mk
+index 3197ec1..8a5b6fc 100755
+--- a/prebuilt/Android.mk
++++ b/prebuilt/Android.mk
+@@ -38,7 +38,7 @@ ifneq ($(wildcard external/one-true-awk/Android.bp),)
+ 	RECOVERY_BINARY_SOURCE_FILES += $(TARGET_OUT_EXECUTABLES)/awk
+ endif
+ 
+-ifneq ($(filter $(PRODUCT_USE_DYNAMIC_PARTITIONS) $(TW_INCLUDE_FASTBOOTD),true),)
++ifeq ($(TW_INCLUDE_FASTBOOTD),true)
+ RECOVERY_BINARY_SOURCE_FILES += $(TARGET_RECOVERY_ROOT_OUT)/system/bin/fastbootd
+ endif
+ RECOVERY_BINARY_SOURCE_FILES += $(TARGET_OUT_EXECUTABLES)/bc
+@@ -49,7 +49,7 @@ RECOVERY_BINARY_SOURCE_FILES += $(TARGET_OUT_EXECUTABLES)/tune2fs
+ RECOVERY_BINARY_SOURCE_FILES += $(TARGET_OUT_EXECUTABLES)/resize2fs
+ 
+ #RELINK_SOURCE_FILES += $(TARGET_OUT_EXECUTABLES)/twrpmtp
+-ifneq ($(filter $(PRODUCT_USE_DYNAMIC_PARTITIONS) $(TW_INCLUDE_FASTBOOTD),true),)
++ifeq ($(TW_INCLUDE_FASTBOOTD),true)
+ RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_RECOVERY_ROOT_OUT)/system/lib64/android.hardware.fastboot@1.0.so
+ endif
+ RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_RECOVERY_ROOT_OUT)/system/lib64/ld-android.so
+diff --git a/startupArgs.cpp b/startupArgs.cpp
+index 954f3f5..3ae8ad4 100755
+--- a/startupArgs.cpp
++++ b/startupArgs.cpp
+@@ -43,6 +43,7 @@ bool startupArgs::processRecoveryArgs(std::vector<std::string> args, int index)
+ 		} else
+ 		printf("'%s'", args[index].c_str());
+ 		if (args[index] == FASTBOOT) {
++#ifdef TW_INCLUDE_FASTBOOTD
+ 			fastboot_mode = true;
+ 			android::base::SetProperty("sys.usb.config", "none");
+ 			android::base::SetProperty("sys.usb.configfs", "0");
+@@ -51,6 +52,9 @@ bool startupArgs::processRecoveryArgs(std::vector<std::string> args, int index)
+ 			android::base::SetProperty("sys.usb.config", "fastboot");
+ 			DataManager::SetValue("tw_enable_adb", 0);
+ 			DataManager::SetValue("tw_enable_fastboot", 1);
++#else
++			LOGINFO("No fastboot mode in this build, starting normally\n");
++#endif
+ 		} else if (args[index].find(UPDATE_PACKAGE) != std::string::npos || args[index].find(SPECIAL_UPDATE_PACKAGE) != std::string::npos) {
+ 			std::string::size_type eq_pos = args[index].find("=");
+ 			std::string arg = args[index].substr(eq_pos + 1, args[index].size());

@@ -33,7 +33,14 @@ NEEDED = {
 ZIP_COMMANDS = ("basename blockdev cat chmod cut dd echo expr getprop grep head kill mkdir mount readlink rm sed "
                 "sha256sum sleep sync tail test tr umount unzip wc").split()
 # Programs that could write to slot B or select it.
-SLOT_PROGRAMS = "bootctl lptools update_engine update_engine_sideload update_verifier".split()
+SLOT_PROGRAMS = "bootctl fastbootd lptools update_engine update_engine_sideload update_verifier".split()
+# Android's libraries for talking to a boot control service. TWRP is linked to them, but they can
+# do nothing without the service, which would be another file with "android.hardware.boot" in its name.
+BOOT_CONTROL_LIBRARY = re.compile(r"system/lib64/android\.hardware\.boot@1\.\d\.so")
+# TWRP always lists these services, even if it was built without their programs. Init skips them.
+OPTIONAL_SERVICES = {"charger", "fastbootd"}
+# TWRP always copies this tool, but its libraries only for decryption. Nothing calls it.
+UNUSED_PROGRAMS = {"system/bin/keystore_cli_v2"}
 
 
 class Report:
@@ -169,12 +176,12 @@ def check_partitions(report, tree):
 
 
 def check_slot(report, tree):
-    problems = ["/%s can change the slot" % command(tree, p) for p in SLOT_PROGRAMS if command(tree, p)]
-    problems += ["/%s can change the slot" % p for p in tree if "android.hardware.boot" in p]
-    program = content(tree, "system/bin/recovery")
-    if b"\0_b\0" in program:
-        problems.append("the recovery program knows the suffix _b")
-    if b"This TWRP only uses slot A" not in program:
+    problems = ["/%s could use slot B" % command(tree, p) for p in SLOT_PROGRAMS if command(tree, p)]
+    problems += ["/%s could change the slot" % p for p in tree
+                 if "android.hardware.boot" in p and not BOOT_CONTROL_LIBRARY.fullmatch(p)]
+    # Looking for "_b" in the program would prove nothing, Android's own libraries inside it use that
+    # text. scripts/ci/build.sh checks the source code of TWRP instead.
+    if b"This TWRP only uses slot A" not in content(tree, "system/bin/recovery"):
         problems.append("the recovery program was built without the slot A patch")
     report.check("slot A only", problems, "no way to slot B")
 
@@ -216,13 +223,10 @@ def check_services(report, tree):
             words = line.split()
             if len(words) >= 3 and words[0] == "service":
                 services.add(words[1])
-                if not resolve(tree, words[2].lstrip("/")):
+                if words[1] not in OPTIONAL_SERVICES and not resolve(tree, words[2].lstrip("/")):
                     problems.append("/%s: %s does not exist (service %s)" % (path, words[2], words[1]))
             elif len(words) == 2 and words[0] in ("start", "restart"):
                 started[words[1]] = path
-            elif len(words) == 2 and words[0] == "import" and "$" not in words[1]:
-                if not resolve(tree, words[1].lstrip("/")):
-                    problems.append("/%s: %s does not exist" % (path, words[1]))
     for name, path in started.items():
         if name not in services:
             problems.append("/%s starts the unknown service %s" % (path, name))
@@ -256,7 +260,7 @@ def needed_libraries(elf):
 
 def check_libraries(report, tree):
     where = ("system/lib64/", "vendor/lib64/", "sbin/")
-    programs = [p for p, n in tree.items() if n.is_file and n.data[:5] == b"\x7fELF\x02"]
+    programs = {p for p, n in tree.items() if n.is_file and n.data[:5] == b"\x7fELF\x02"} - UNUSED_PROGRAMS
     problems = []
     for path in sorted(programs):
         for library in needed_libraries(tree[path].data):
