@@ -1,0 +1,184 @@
+Bring USB back after a sideload
+
+A sideload from the menu left TWRP hanging while MTP was on, even after Cancel: USB stayed off and
+only a forced restart helped. TWRP stops its MTP server for the sideload and notes the state of
+USB to restore it later. It did not wait until init was done with switching, so it noted the old
+"mtp,adb". After the sideload it asked for that state again and waited for it without a limit.
+But that state needs the MTP server, and TWRP starts it only after the waiting.
+
+Now every change waits until init is done, at most 10 seconds, and twrp_sideload() itself stops
+and starts MTP. "twrp sideload" from adb shell gets that too. It also installed the zip a second
+time after the PC had already closed it, and reported a failure after a good sideload.
+
+diff --git a/gui/action.cpp b/gui/action.cpp
+index 6788061..4db3e4f 100755
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -1574,7 +1574,6 @@ int GUIAction::adbsideload(std::string arg __unused)
+ 		operation_end(0);
+ 	} else {
+ 		gui_msg("start_sideload=Starting ADB sideload feature...");
+-		bool mtp_was_enabled = TWFunc::Toggle_MTP(false);
+ 
+ 		// wait for the adb connection
+ 		Device::BuiltinAction reboot_action = Device::REBOOT_BOOTLOADER;
+@@ -1595,7 +1594,6 @@ int GUIAction::adbsideload(std::string arg __unused)
+ 			if (wipe_dalvik)
+ 				PartitionManager.Wipe_Dalvik_Cache();
+ 		}
+-		TWFunc::Toggle_MTP(mtp_was_enabled);
+ 		reinject_after_flash();
+ 		operation_end(ret);
+ 	}
+diff --git a/openrecoveryscript.cpp b/openrecoveryscript.cpp
+index c2ff0fe..805853d 100755
+--- a/openrecoveryscript.cpp
++++ b/openrecoveryscript.cpp
+@@ -380,7 +380,6 @@ int OpenRecoveryScript::run_script_file(void) {
+ 				DataManager::SetValue("tw_action_text2", gui_parse_text("{@sideload}"));
+ 				install_cmd = -1;
+ 
+-				int wipe_cache = 0;
+ 				string result;
+ 
+ 				gui_msg("start_sideload=Starting ADB sideload feature...");
+@@ -391,12 +390,7 @@ int OpenRecoveryScript::run_script_file(void) {
+ 					if (ret_val == -2)
+ 						gui_err("need_new_adb=You need adb 1.0.32 or newer to sideload to this device.");
+ 					ret_val = 1; // failure
+-				} else if (TWinstall_zip(FUSE_SIDELOAD_HOST_PATHNAME, &wipe_cache) == 0) {
+-					if (wipe_cache)
+-						PartitionManager.Wipe_By_Path("/cache");
+-				} else {
+-					ret_val = 1; // failure
+-				}
++				} // else twrp_sideload() has already installed the zip
+ 				PartitionManager.Unlock_Block_Partitions();
+ 				PartitionManager.Update_System_Details();
+ 				sideload = 1; // Causes device to go to the home screen afterwards
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 71418e3..f61987f 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2754,6 +2754,17 @@ TWPartition *TWPartitionManager::Get_Default_Storage_Partition()
+ 	return res;
+ }
+ 
++// init switches USB in several steps after sys.usb.config was set. sys.usb.state tells when it is
++// done. The next change has to wait for that, or a sideload restores a state that was already gone.
++static void Set_USB_Config(const char* config) {
++	if (android::base::GetProperty("sys.usb.config", "") == config &&
++			android::base::GetProperty("sys.usb.state", "") == config)
++		return;
++	property_set("sys.usb.config", config);
++	if (!android::base::WaitForProperty("sys.usb.state", config, std::chrono::seconds(10)))
++		LOGINFO("USB is still not switched to '%s'\n", config);
++}
++
+ bool TWPartitionManager::Enable_MTP(void) {
+ #ifdef TW_HAS_MTP
+ 	if (mtppid) {
+@@ -2773,13 +2784,14 @@ bool TWPartitionManager::Enable_MTP(void) {
+ 	if (strcmp(old_value, "mtp,adb") != 0) {
+ 		char vendor[PROPERTY_VALUE_MAX];
+ 		char product[PROPERTY_VALUE_MAX];
+-		property_set("sys.usb.config", "none");
++		Set_USB_Config("none");
+ 		property_get("usb.vendor", vendor, "18D1");
+ 		property_get("usb.product.mtpadb", product, "4EE2");
+ 		string vendorstr = vendor;
+ 		string productstr = product;
+ 		TWFunc::write_to_file("/sys/class/android_usb/android0/idVendor", vendorstr);
+ 		TWFunc::write_to_file("/sys/class/android_usb/android0/idProduct", productstr);
++		// No waiting here: this one is done when the MTP server below is ready
+ 		property_set("sys.usb.config", "mtp,adb");
+ 	}
+ 	/* To enable MTP debug, use the twrp command line feature:
+@@ -2829,7 +2841,7 @@ bool TWPartitionManager::Disable_MTP(void) {
+ 	if (strcmp(old_value, "adb") != 0) {
+ 		char vendor[PROPERTY_VALUE_MAX];
+ 		char product[PROPERTY_VALUE_MAX];
+-		property_set("sys.usb.config", "none");
++		Set_USB_Config("none");
+ 		property_get("usb.vendor", vendor, "18D1");
+ 		property_get("usb.product.adb", product, "D001");
+ 		string vendorstr = vendor;
+@@ -2850,7 +2862,7 @@ bool TWPartitionManager::Disable_MTP(void) {
+ 		mtp_write_fd = -1;
+ 	}
+ #endif
+-	property_set("sys.usb.config", "adb");
++	Set_USB_Config("adb");
+ #ifdef TW_HAS_MTP
+ 	DataManager::SetValue("tw_mtp_enabled", 0);
+ 	return true;
+diff --git a/twrpinstall/adb_install.cpp b/twrpinstall/adb_install.cpp
+index 5486b7e..16dafdb 100755
+--- a/twrpinstall/adb_install.cpp
++++ b/twrpinstall/adb_install.cpp
+@@ -49,6 +49,7 @@
+ #include "otautil/sysutil.h"
+ #include "recovery_ui/device.h"
+ #include "recovery_ui/ui.h"
++#include "twrp-functions.hpp"
+ 
+ // A CommandFunction returns a pair of (result, should_continue), which indicates the command
+ // execution result and whether it should proceed to the next iteration. The execution result will
+@@ -63,7 +64,18 @@ pid_t GetMiniAdbdPid() {
+ 
+ static bool SetUsbConfig(const std::string& state) {
+   android::base::SetProperty("sys.usb.config", state);
+-  return android::base::WaitForProperty("sys.usb.state", state);
++  // With a limit, so that TWRP stays usable if init cannot reach that state
++  return android::base::WaitForProperty("sys.usb.state", state, std::chrono::seconds(10));
++}
++
++// The MTP server has to stop before a sideload and start again after it. "mtp,adb" depends on it,
++// so init alone cannot bring that state back.
++static void RestoreUsb(bool mtp_was_running) {
++  if (mtp_was_running) {
++    TWFunc::Toggle_MTP(true);
++  } else if (!SetUsbConfig("adb")) {
++    LOG(ERROR) << "Failed to set USB config to adb";
++  }
+ }
+ 
+ // Parses the minadbd command in |message|; returns MinadbdCommand::kError upon errors.
+@@ -313,6 +325,8 @@ static void CreateMinadbdServiceAndExecuteCommands(
+   // the usb state to be updated, which depends on sys.usb.ffs.ready=1 set in the adb daemon.
+   if (!SetUsbConfig("sideload")) {
+     LOG(ERROR) << "Failed to set usb config to sideload";
++    kill(child, SIGKILL);
++    waitpid(child, nullptr, 0);
+     return;
+   }
+ 
+@@ -337,11 +351,12 @@ static void CreateMinadbdServiceAndExecuteCommands(
+ 
+   int twrp_sideload(const char* install_file, Device::BuiltinAction* reboot_action) {
+ 
+-  // Save the usb state to restore after the sideload operation.
+-  std::string usb_state = android::base::GetProperty("sys.usb.state", "none");
++  const bool mtp_was_running = android::base::GetProperty("sys.usb.config", "") == "mtp,adb";
++  if (mtp_was_running) TWFunc::Toggle_MTP(false);
+   // Clean up state and stop adbd.
+-  if (usb_state != "none" && !SetUsbConfig("none")) {
++  if (!SetUsbConfig("none")) {
+     LOG(ERROR) << "Failed to clear USB config";
++    RestoreUsb(mtp_was_running);
+     return INSTALL_ERROR;
+   }
+ 
+@@ -369,11 +384,7 @@ static void CreateMinadbdServiceAndExecuteCommands(
+     LOG(ERROR) << "Failed to clear USB config";
+   }
+ 
+-  if (usb_state != "none") {
+-    if (!SetUsbConfig(usb_state)) {
+-      LOG(ERROR) << "Failed to set USB config to " << usb_state;
+-    }
+-  }
++  RestoreUsb(mtp_was_running);
+ 
+   return install_result;
+ }

@@ -2,8 +2,9 @@
 
 Made for firmware **A556BXXSABYI1** (One UI 7, Android 15, bootloader binary A).
 
-**Status:** an earlier build starts on a real phone, and adb works. The navigation with keys is
-only tested on a PC so far. Sideload, the SD card and USB keyboards are not tested yet.
+**Status:** an earlier build starts on a real phone. adb works there, and a zip went through with
+adb sideload. The navigation with keys is only tested on a PC so far. The SD card and USB
+keyboards are not tested yet.
 
 Other TWRP images for this phone replace the whole `vendor_boot` partition. That partition
 also holds kernel modules for Android, and with modules from another firmware Android has no
