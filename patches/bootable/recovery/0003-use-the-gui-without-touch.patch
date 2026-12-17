@@ -1,0 +1,1406 @@
+Use the GUI without touch: volume keys, power key, USB keyboard
+
+On a phone with a broken touchscreen, TWRP could only be used over adb. Now a
+frame marks one place on the page. The volume keys move it, the power key
+selects. To swipe, hold the power key, so that a short press never starts
+anything dangerous. Both volume keys together go back. The arrow keys, Tab,
+Enter and Esc of a USB keyboard do the same. Touch works as before.
+
+While something is running, the power key still turns the screen off. "Cancel"
+gets the frame only after another key was pressed.
+
+Changes for this in other places:
+ - The logo in the theme is left out, "home" does the same.
+ - "back" closes the three pages that only a tap could close.
+ - "Format Data" always starts with an empty text field. Before, the "yes" from
+   the last time was still there, and one press would have formatted again.
+ - A sideload cannot be cancelled any more once its zip is being installed.
+ - "Simulate actions" is good for practising with the keys. It did not cover
+   flashing an image, now it does. A simulated backup now counts as a running
+   operation, like a real one.
+ - ev_get() reports when an input device was removed or when all devices were
+   opened again, because the release of a key can get lost then.
+ - A slider goes back to its start when the page changes during a swipe, and one
+   tap can no longer finish such a swipe.
+ - GUIScrollList sets hasScroll in the constructor, it was read before it had a
+   value.
+
+diff --git a/gui/Android.bp b/gui/Android.bp
+index db982c7..9154d88 100644
+--- a/gui/Android.bp
++++ b/gui/Android.bp
+@@ -66,6 +66,7 @@ cc_library_static {
+         "slidervalue.cpp",
+         "listbox.cpp",
+         "keyboard.cpp",
++        "keynav.cpp",
+         "input.cpp",
+         "blanktimer.cpp",
+         "partitionlist.cpp",
+diff --git a/gui/action.cpp b/gui/action.cpp
+index 0d09400..6788061 100755
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -1247,13 +1247,13 @@ int GUIAction::refreshsizes(std::string arg __unused)
+ 
+ int GUIAction::nandroid(std::string arg)
+ {
++	operation_start("Nandroid");
+ 	if (simulate) {
+ 		PartitionManager.stop_backup.set_value(0);
+ 		DataManager::SetValue("tw_partition", "Simulation");
+ 		simulate_progress_bar();
+ 		operation_end(0);
+ 	} else {
+-		operation_start("Nandroid");
+ 		int ret = 0;
+ 
+ 		if (arg == "backup") {
+@@ -1794,6 +1794,12 @@ int GUIAction::flashimage(std::string arg __unused)
+ 	bool flag = true;
+ 
+ 	operation_start("Flash Image");
++	if (simulate) {
++		simulate_progress_bar();
++		operation_end(0);
++		return 0;
++	}
++
+ 	string path, filename;
+ 	DataManager::GetValue("tw_zip_location", path);
+ 	DataManager::GetValue("tw_file", filename);
+diff --git a/gui/button.cpp b/gui/button.cpp
+index 4ce595b..9415b6b 100755
+--- a/gui/button.cpp
++++ b/gui/button.cpp
+@@ -53,6 +53,7 @@ GUIButton::GUIButton(xml_node<>* node)
+ 	hasHighlightColor = false;
+ 	renderHighlight = false;
+ 	hasFill = false;
++	mKeyNav = LoadAttrInt(node, "keynav", 1) != 0;
+ 
+ 	if (!node)  return;
+ 
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 874cdd9..c7f7145 100755
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -50,6 +50,7 @@ extern "C"
+ #include "../openrecoveryscript.hpp"
+ #include "../orscmd/orscmd.h"
+ #include "blanktimer.hpp"
++#include "keynav.hpp"
+ #include "tw_atomic.hpp"
+ 
+ // Enable to print render time of each frame to the log file
+@@ -337,6 +338,9 @@ void InputHandler::process_EV_KEY(input_event& ev)
+ 			kb->KeyDown(KEY_BACK);
+ 		else
+ 			kb->KeyUp(KEY_BACK);
++	} else if (KeyNav::HandleKey(ev.code, ev.value)) {
++		key_status = KS_NONE;
++		touch_status = TS_NONE;
+ 	} else if (ev.value != 0) {
+ 		// This is a key press
+ #ifdef TW_USE_KEY_CODE_TOUCH_SYNC
+@@ -613,7 +617,7 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 			else
+ 				idle_frames = 0;
+ 			// due to possible animation objects, we need to delay activating the input timeout
+-			input_timeout_ms = idle_frames > 15 ? 1000 : 0;
++			input_timeout_ms = idle_frames > 15 && !KeyNav::IsKeyHeld() ? 1000 : 0;
+ 
+ #ifndef PRINT_RENDER_TIME
+ 			if (ret > 1)
+diff --git a/gui/keynav.cpp b/gui/keynav.cpp
+new file mode 100644
+index 0000000..82474e9
+--- /dev/null
++++ b/gui/keynav.cpp
+@@ -0,0 +1,817 @@
++/*
++	This file is part of TWRP/TeamWin Recovery Project.
++
++	TWRP is free software: you can redistribute it and/or modify
++	it under the terms of the GNU General Public License as published by
++	the Free Software Foundation, either version 3 of the License, or
++	(at your option) any later version.
++
++	TWRP is distributed in the hope that it will be useful,
++	but WITHOUT ANY WARRANTY; without even the implied warranty of
++	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++	GNU General Public License for more details.
++
++	You should have received a copy of the GNU General Public License
++	along with TWRP.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++// keynav.cpp - Use the GUI without touch: volume keys, power key, USB keyboard
++//
++// A frame marks one place on the page.
++//   Volume up, down    Move the frame, hold to go on
++//   Power              Select
++//   Hold power         On a "swipe to ..." slider: swipe. A short press never
++//                      does that, so nothing dangerous starts by accident.
++//                      Everywhere else: turn the screen off
++//   Both volume keys   Back
++// Select a slider with a number first. Then the volume keys change the number,
++// until power is pressed again. A long text scrolls while the frame is around it.
++// While something is running, there is no frame until a volume key is pressed, and
++// power turns the screen off.
++//
++// USB keyboard: arrows and Tab move, Enter selects, Esc goes back.
++
++#include <linux/input.h>
++#include <stdlib.h>
++#include <time.h>
++
++#include <algorithm>
++#include <map>
++#include <string>
++#include <vector>
++
++extern "C" {
++#include "../twcommon.h"
++}
++#include "../variables.h"
++#include "minuitwrp/minui.h"
++
++#include "rapidxml.hpp"
++#include "objects.hpp"
++#include "blanktimer.hpp"
++#include "keynav.hpp"
++
++enum Function { NONE, PREVIOUS, NEXT, UP, DOWN, LEFT, RIGHT, SELECT, BACK };
++
++// All times are in milliseconds
++static const long long kPairDelay = 80; // between the two keys of a pair
++static const long long kRepeatDelay = 400;
++static const long long kRepeatInterval = 90;
++static const long long kScreenOffDelay = 1000;
++static const long long kSwipeTime = 1500;
++static const long long kMaxFrameTime = 100;
++
++static std::string sPageName;                        // page with the frame
++static std::string sBasePage;                        // the same, or the page below this overlay
++static bool sCameBack = false;                       // only an overlay was opened or closed
++static KeyNavItem sItem;                             // place with the frame
++static std::map<std::string, KeyNavItem> sLastItems; // the same on all other pages
++static KeyNavItem sPressed;                          // selected with the last key press
++static bool sUsed = false;                           // a key was used on this page
++static bool sAdjusting = false;                      // the keys change sItem itself
++
++static int sHeldKey = 0;                             // 0 if no key is held down
++static Function sHeldFunction = NONE;
++static std::string sHeldPage;                        // where the frame was when it was pressed
++static KeyNavItem sHeldItem;
++static bool sPending = false;                        // it has not moved the frame yet
++static long long sNextAction = 0;                    // when holding the key has an effect
++static bool sSwiping = false;
++static long long sSwipeProgress = 0;
++
++static long long sLastUpdate = 0;
++static bool sNeedRender = false;
++
++static long long Now()
++{
++	timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
++}
++
++static int CenterX(const KeyNavItem& item) { return item.x + item.w / 2; }
++static int CenterY(const KeyNavItem& item) { return item.y + item.h / 2; }
++
++static bool SamePlace(const KeyNavItem& a, const KeyNavItem& b)
++{
++	return a.object == b.object && a.index == b.index;
++}
++
++static bool IsHigher(const KeyNavItem& a, const KeyNavItem& b) { return a.y < b.y; }
++static bool IsFurtherLeft(const KeyNavItem& a, const KeyNavItem& b) { return a.x < b.x; }
++
++// Find all places of the active page in reading order, return its name
++static std::string GetItems(std::vector<KeyNavItem>& items)
++{
++	std::vector<ActionObject*> objects;
++	std::string name = PageManager::GetActiveActions(objects);
++
++	// Objects are sorted as a whole, so that a list or keyboard stays together
++	std::vector<KeyNavItem> blocks;
++	std::map<ActionObject*, std::vector<KeyNavItem> > places;
++	for (size_t i = 0; i < objects.size(); i++)
++	{
++		std::vector<KeyNavItem> found;
++		objects[i]->GetKeyNavItems(found);
++		if (found.empty())
++			continue;
++
++		// Later objects cover earlier ones
++		for (size_t j = 0; j < blocks.size(); )
++		{
++			if (objects[i]->IsInRegion(CenterX(blocks[j]), CenterY(blocks[j])))
++				blocks.erase(blocks.begin() + j);
++			else
++				j++;
++		}
++
++		KeyNavItem block = found[0];
++		objects[i]->GetActionPos(block.x, block.y, block.w, block.h);
++		blocks.push_back(block);
++		places[objects[i]] = found;
++	}
++
++	std::stable_sort(blocks.begin(), blocks.end(), IsHigher);
++	for (size_t start = 0, end; start < blocks.size(); start = end)
++	{
++		// Objects side by side are one line
++		for (end = start + 1; end < blocks.size(); end++)
++			if (CenterY(blocks[end]) >= blocks[start].y + blocks[start].h)
++				break;
++		std::stable_sort(blocks.begin() + start, blocks.begin() + end, IsFurtherLeft);
++	}
++
++	for (size_t i = 0; i < blocks.size(); i++)
++	{
++		const std::vector<KeyNavItem>& found = places[blocks[i].object];
++		items.insert(items.end(), found.begin(), found.end());
++	}
++	return name;
++}
++
++static int FindExact(const std::vector<KeyNavItem>& items, const KeyNavItem& item)
++{
++	for (size_t i = 0; i < items.size(); i++)
++		if (SamePlace(items[i], item))
++			return i;
++	return -1;
++}
++
++// The place closest to the old one, if possible in the same list or keyboard
++static int FindNearest(const std::vector<KeyNavItem>& items, const KeyNavItem& item)
++{
++	int best = -1;
++	long long best_distance = 0;
++	bool best_same = false;
++	for (size_t i = 0; i < items.size(); i++)
++	{
++		bool same = items[i].object == item.object;
++		long long dx = CenterX(items[i]) - CenterX(item);
++		long long dy = CenterY(items[i]) - CenterY(item);
++		long long distance = dx * dx + dy * dy;
++		if (best < 0 || (same && !best_same) || (same == best_same && distance < best_distance))
++		{
++			best = i;
++			best_distance = distance;
++			best_same = same;
++		}
++	}
++	return best;
++}
++
++// Tabs at the top are at the same position on each of their pages. After selecting
++// one, the frame stays there.
++static int FindTab(const std::vector<KeyNavItem>& items)
++{
++	if (!sPressed.object || sPressed.kind != KeyNavItem::BUTTON || CenterY(sPressed) > gr_fb_height() / 4)
++		return -1;
++	for (size_t i = 0; i < items.size(); i++)
++		if (items[i].kind == KeyNavItem::BUTTON && items[i].x == sPressed.x && items[i].y == sPressed.y &&
++			items[i].w == sPressed.w && items[i].h == sPressed.h)
++			return i;
++	return -1;
++}
++
++static int FindKind(const std::vector<KeyNavItem>& items, KeyNavItem::Kind kind)
++{
++	for (size_t i = 0; i < items.size(); i++)
++		if (items[i].kind == kind && items[i].visible)
++			return i;
++	return -1;
++}
++
++// Find the place with the frame on the active page
++//  Return its position in items, or -1 if there is nothing to select
++static int Locate(std::vector<KeyNavItem>& items)
++{
++	std::string name = GetItems(items);
++
++	// A text alone needs no frame. The volume keys scroll it, see Move()
++	if (items.empty() || (items.size() == 1 && items[0].kind == KeyNavItem::TEXT))
++		return -1;
++
++	if (name != sPageName)
++	{
++		if (!sPageName.empty())
++			sLastItems[sPageName] = sItem;
++		sPageName = name;
++		sUsed = false;
++
++		std::string base = PageManager::GetCurrentPage();
++		sCameBack = base == sBasePage;
++		sBasePage = base;
++	}
++
++	int pos;
++	if (sUsed)
++	{
++		pos = FindExact(items, sItem);
++		if (pos < 0)
++			pos = FindNearest(items, sItem);
++	}
++	else
++	{
++		// Where to start on a page. Look again each time, some lists are filled later
++		pos = FindTab(items);
++		if (pos < 0 && !sCameBack)
++			pos = FindKind(items, KeyNavItem::FIELD);
++		if (pos < 0 && sLastItems.count(name) && !DataManager::GetIntValue(TW_ACTION_BUSY))
++		{
++			pos = FindExact(items, sLastItems[name]);
++			if (pos >= 0 && !SamePlace(items[pos], sItem))
++				items[pos].object->ShowKeyNavItem(items[pos]);
++		}
++		if (pos < 0)
++			pos = FindKind(items, KeyNavItem::ROW);
++		if (pos < 0)
++			pos = FindKind(items, KeyNavItem::BUTTON);
++		if (pos < 0)
++			pos = 0;
++	}
++
++	if (!SamePlace(items[pos], sItem))
++		sAdjusting = false;
++	sItem = items[pos];
++	return pos;
++}
++
++// The only button of a running operation is "Cancel", and the frame always starts there.
++// People press the power key to turn the screen off then, so it must not cancel before
++// another key shows the frame.
++static bool IsHidden()
++{
++	return !sUsed && sItem.kind == KeyNavItem::BUTTON && DataManager::GetIntValue(TW_ACTION_BUSY);
++}
++
++// The next place in the direction of an arrow key, -1 if there is none
++static int FindInDirection(const std::vector<KeyNavItem>& items, int pos, Function direction)
++{
++	const KeyNavItem& from = items[pos];
++	int best = -1;
++	long long best_distance = 0;
++	for (size_t i = 0; i < items.size(); i++)
++	{
++		const KeyNavItem& to = items[i];
++		if (to.object != from.object && !to.visible)
++			continue;
++
++		long long dx = CenterX(to) - CenterX(from);
++		long long dy = CenterY(to) - CenterY(from);
++		bool beside = to.y < from.y + from.h && from.y < to.y + to.h;
++		bool match = false;
++		long long distance = llabs(dx);
++		switch (direction)
++		{
++		case UP:
++			match = CenterY(to) < from.y;
++			distance -= dy * gr_fb_width(); // the next line first
++			break;
++		case DOWN:
++			match = CenterY(to) >= from.y + from.h;
++			distance += dy * gr_fb_width();
++			break;
++		case LEFT:
++			match = beside && CenterX(to) < from.x;
++			break;
++		case RIGHT:
++			match = beside && CenterX(to) >= from.x + from.w;
++			break;
++		default:
++			break;
++		}
++		if (match && (best < 0 || distance < best_distance))
++		{
++			best = i;
++			best_distance = distance;
++		}
++	}
++	return best;
++}
++
++static void Move(Function function, bool repeated)
++{
++	std::vector<KeyNavItem> items;
++	int pos = Locate(items);
++	bool back = function == PREVIOUS || function == UP || function == LEFT;
++	bool sideways = function == LEFT || function == RIGHT;
++	if (pos < 0)
++	{
++		if (!items.empty())
++			items[0].object->StepKeyNavItem(back ? 1 : -1);
++		return;
++	}
++
++	bool hidden = IsHidden();
++	sUsed = true;
++	if (hidden)
++		return; // this key only shows the frame
++
++	if (sAdjusting || (sideways && sItem.kind == KeyNavItem::VALUE))
++	{
++		// Up is more, right is more
++		sItem.object->StepKeyNavItem(back != sideways ? 1 : -1);
++		return;
++	}
++
++	// A text scrolls to its end, after that the frame moves on
++	if (sItem.kind == KeyNavItem::TEXT && !sideways && sItem.object->StepKeyNavItem(back ? 1 : -1))
++		return;
++
++	int count = items.size();
++	int next;
++	if (function == PREVIOUS || function == NEXT)
++	{
++		next = pos + (back ? -1 : 1);
++		// Only a new press goes around, a held key stops at the end
++		if (next < 0 || next >= count)
++			next = repeated ? pos : (next + count) % count;
++	}
++	else
++		next = FindInDirection(items, pos, function);
++
++	if (next >= 0 && next != pos)
++	{
++		sItem = items[next];
++		sItem.object->ShowKeyNavItem(sItem);
++	}
++}
++
++static void EndSwipe(bool complete)
++{
++	sSwiping = false;
++	// A touch that ends far away from the slider does not count
++	int y = complete ? CenterY(sItem) : -gr_fb_height();
++	sItem.object->NotifyTouch(TOUCH_DRAG, sItem.x + sItem.w, y);
++	sItem.object->NotifyTouch(TOUCH_RELEASE, sItem.x + sItem.w, y);
++}
++
++// Check that the frame is still where it was when the key was pressed
++static bool IsStillThere()
++{
++	std::vector<KeyNavItem> items;
++	return Locate(items) >= 0 && sPageName == sHeldPage && SamePlace(sItem, sHeldItem);
++}
++
++// Stop what the held key was doing
++static void ForgetKey()
++{
++	if (sSwiping && IsStillThere())
++		EndSwipe(false);
++	sSwiping = false;
++	sPending = false;
++	sHeldKey = 0;
++	sHeldFunction = NONE;
++	sNeedRender = true;
++}
++
++static void ReleaseKey()
++{
++	int key = sHeldKey;
++	Function function = sHeldFunction;
++	bool move = sPending;
++	bool select = function == SELECT && !sSwiping;
++	ForgetKey();
++	if (move)
++		Move(function, false);
++	if (!select || !IsStillThere())
++		return;
++
++	sPressed = sItem;
++	if (sItem.kind == KeyNavItem::VALUE)
++		sAdjusting = !sAdjusting;
++	else if (sItem.kind == KeyNavItem::FIELD && key != KEY_POWER)
++		PageManager::NotifyCharInput(KEYBOARD_ACTION); // Enter confirms the text
++	else if (sItem.object->SelectKeyNavItem(sItem))
++		sItem.index = 0;
++}
++
++static Function GetFunction(int key)
++{
++	switch (key)
++	{
++	case KEY_VOLUMEUP:
++		return PREVIOUS;
++	case KEY_VOLUMEDOWN:
++		return NEXT;
++	case KEY_POWER:
++		return SELECT;
++	}
++
++	// The terminal needs all keys of a USB keyboard for itself
++	std::vector<ActionObject*> objects;
++	PageManager::GetActiveActions(objects);
++	for (size_t i = 0; i < objects.size(); i++)
++		if (objects[i]->UsesAllKeys())
++			return NONE;
++
++	HardwareKeyboard* kb = PageManager::GetHardwareKeyboard();
++	switch (key)
++	{
++	case KEY_UP:
++		return UP;
++	case KEY_DOWN:
++		return DOWN;
++	case KEY_LEFT:
++		return LEFT;
++	case KEY_RIGHT:
++		return RIGHT;
++	case KEY_TAB:
++		return kb->IsKeyDown(KEY_LEFTSHIFT) || kb->IsKeyDown(KEY_RIGHTSHIFT) ? PREVIOUS : NEXT;
++	case KEY_ENTER:
++	case KEY_KPENTER:
++		return SELECT;
++	case KEY_ESC:
++		return BACK;
++	}
++	return NONE;
++}
++
++bool KeyNav::HandleKey(int key, int value)
++{
++	HardwareKeyboard* kb = PageManager::GetHardwareKeyboard();
++
++	// An input device is gone, and the release of its keys can be lost, see ev_get()
++	if (key == KEY_RESERVED)
++	{
++		ForgetKey();
++		kb->KeyUp(KEY_POWER); // otherwise each volume down would be a screenshot
++		return true;
++	}
++
++	if (value != 1 && key == sHeldKey)
++	{
++		if (value == 0)
++			ReleaseKey();
++		return true;
++	}
++
++	// The theme gets only what belongs to a press that it knows. A repeat of Enter would
++	// confirm the text field, no matter where the frame is
++	if (value == 2 && (!kb->IsKeyDown(key) || GetFunction(key) == SELECT))
++		return true;
++	if (value != 1)
++		return false;
++
++	// The power key turns the screen on, see the theme
++	if (blankTimer.isScreenOff())
++		return false;
++
++	// The theme has the power key already, see below. This can become a screenshot
++	if (key == KEY_VOLUMEDOWN && kb->IsKeyDown(KEY_POWER))
++		return false;
++
++	Function function = GetFunction(key);
++	if (function == NONE)
++		return false;
++
++	if (sHeldKey)
++	{
++		int first = sHeldKey;
++		Function first_function = sHeldFunction;
++		bool move = sPending;
++		ForgetKey();
++		if ((first == KEY_VOLUMEUP && key == KEY_VOLUMEDOWN) ||
++			(first == KEY_VOLUMEDOWN && key == KEY_VOLUMEUP))
++			function = BACK;
++		else if ((first == KEY_VOLUMEDOWN && key == KEY_POWER) ||
++			(first == KEY_POWER && key == KEY_VOLUMEDOWN))
++		{
++			// Screenshot, see the theme
++			kb->KeyDown(first);
++			return false;
++		}
++		else if (move && IsStillThere() && !IsHidden())
++			Move(first_function, false); // these two are no pair
++	}
++
++	std::vector<KeyNavItem> items;
++	int pos = Locate(items);
++	bool hidden = pos >= 0 && IsHidden();
++	if (pos >= 0 && !hidden)
++		sUsed = true;
++	sPressed.object = NULL;
++
++	// Nothing to select: the power key turns the screen off, see the theme
++	if (function == SELECT && (pos < 0 || hidden))
++		return false;
++
++	// In a text field, these arrows move the cursor
++	if ((function == LEFT || function == RIGHT) && pos >= 0 && sItem.kind == KeyNavItem::FIELD)
++		return false;
++
++	blankTimer.resetTimerAndUnblank();
++	sHeldKey = key;
++	sHeldFunction = function;
++	sHeldPage = sPageName;
++	sHeldItem = sItem;
++	sNeedRender = true;
++
++	if (function == BACK)
++	{
++		PageManager::NotifyKey(KEY_BACK, true);
++		PageManager::NotifyKey(KEY_BACK, false);
++	}
++	else if (function == SELECT)
++	{
++		sNextAction = Now() + kScreenOffDelay;
++		if (!sItem.visible)
++		{
++			// Never select what nobody can see
++			sItem.object->ShowKeyNavItem(sItem);
++			sHeldFunction = NONE;
++		}
++		else if (sItem.kind == KeyNavItem::SWIPE)
++		{
++			sSwiping = true;
++			sSwipeProgress = 0;
++			sItem.object->NotifyTouch(TOUCH_START, sItem.x, CenterY(sItem));
++		}
++	}
++	else if (key == KEY_VOLUMEUP || key == KEY_VOLUMEDOWN)
++	{
++		// Wait a moment, this can be the first key of a pair
++		sPending = true;
++		sNextAction = Now() + kPairDelay;
++	}
++	else
++	{
++		sNextAction = Now() + kRepeatDelay;
++		Move(function, false);
++	}
++	return true;
++}
++
++bool KeyNav::IsKeyHeld(void)
++{
++	return sHeldFunction != NONE;
++}
++
++int KeyNav::Update(void)
++{
++	// If something has kept the GUI busy, the release of the key may still be
++	// waiting. That time must not count for a swipe.
++	long long now = Now();
++	long long frame_time = std::min(now - sLastUpdate, kMaxFrameTime);
++	sLastUpdate = now;
++
++	switch (sHeldFunction)
++	{
++	case NONE:
++	case BACK:
++		break;
++
++	case SELECT:
++		sSwipeProgress += frame_time;
++		if (!IsStillThere())
++		{
++			// The page has changed by itself, this key press is not meant for the new one
++			sSwiping = false;
++			sHeldFunction = NONE;
++			sNeedRender = true;
++		}
++		else if (sSwiping && sSwipeProgress < kSwipeTime)
++			sItem.object->NotifyTouch(TOUCH_DRAG, sItem.x + sItem.w * sSwipeProgress / kSwipeTime, CenterY(sItem));
++		else if (sSwiping)
++		{
++			EndSwipe(true);
++			sHeldFunction = NONE;
++			sNeedRender = true;
++		}
++		else if (sHeldKey == KEY_POWER && now >= sNextAction)
++		{
++			sHeldFunction = NONE;
++			sNeedRender = true;
++			blankTimer.toggleBlank();
++		}
++		break;
++
++	default:
++		if (now >= sNextAction)
++		{
++			sNextAction = now + (sPending ? kRepeatDelay : kRepeatInterval);
++			sNeedRender = true;
++			blankTimer.resetTimerAndUnblank();
++			Move(sHeldFunction, !sPending);
++			sPending = false;
++		}
++		break;
++	}
++
++	if (!sNeedRender)
++		return 0;
++	sNeedRender = false;
++	return 2;
++}
++
++void KeyNav::Render(void)
++{
++	std::vector<KeyNavItem> items;
++	if (Locate(items) < 0 || !sItem.visible || IsHidden())
++		return;
++
++	int line = std::max(gr_fb_width() / 135, 2);
++	int left = std::max(sItem.x - line, 0);
++	int top = std::max(sItem.y - line, 0);
++	int right = std::min(sItem.x + sItem.w + line, gr_fb_width());
++	int bottom = std::min(sItem.y + sItem.h + line, gr_fb_height());
++
++	if (sAdjusting || sHeldFunction == SELECT)
++		gr_color(255, 255, 255, 255);
++	else
++		gr_color(255, 152, 0, 255);
++	gr_fill(left, top, right - left, line);
++	gr_fill(left, bottom - line, right - left, line);
++	gr_fill(left, top, line, bottom - top);
++	gr_fill(right - line, top, line, bottom - top);
++
++	if (sItem.kind != KeyNavItem::SWIPE)
++		return;
++
++	// Nobody can guess how to swipe with a key
++	FontResource* font = PageManager::GetResources()->FindFont("font_s");
++	if (!font || !font->GetResource())
++		return;
++	std::string text = gui_lookup("keynav_hold", "Hold the power key");
++	int width = twrpTruetype::gr_ttf_measureEx(text.c_str(), font->GetResource()) + 4 * line;
++	int height = font->GetHeight() + line;
++	gr_fill(CenterX(sItem) - width / 2, top, width, height);
++	gr_color(0, 0, 0, 255);
++	gr_textEx_scaleW(CenterX(sItem), top + height / 2, text.c_str(), font->GetResource(), width, CENTER, 0);
++}
++
++// ---------------------------------------------------------------------------
++// What the objects of a page offer to the keys, see ActionObject
++
++// Good for everything that reacts to a tap
++bool ActionObject::SelectKeyNavItem(const KeyNavItem& item)
++{
++	NotifyTouch(TOUCH_START, CenterX(item), CenterY(item));
++	NotifyTouch(TOUCH_RELEASE, CenterX(item), CenterY(item));
++	return false;
++}
++
++void GUIButton::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (mKeyNav && isConditionTrue())
++		items.push_back({ this, KeyNavItem::BUTTON, 0, true, mActionX, mActionY, mActionW, mActionH });
++}
++
++void GUICheckbox::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (isConditionTrue())
++		items.push_back({ this, KeyNavItem::BUTTON, 0, true, mActionX, mActionY, mActionW, mActionH });
++}
++
++void GUISlider::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (isConditionTrue())
++		items.push_back({ this, KeyNavItem::SWIPE, 0, true, mActionX, mActionY, mActionW, mActionH });
++}
++
++void GUISliderValue::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (isConditionTrue())
++		items.push_back({ this, KeyNavItem::VALUE, 0, true, mActionX, mActionY, mActionW, mActionH });
++}
++
++bool GUISliderValue::StepKeyNavItem(int steps)
++{
++	int step = std::max((mMax - mMin) / 20, 1);
++	int value = std::min(std::max(mValue + steps * step, mMin), mMax);
++	if (value == mValue)
++		return false;
++
++	mValue = value;
++	mValuePct = pctFromValue(mValue);
++	mRendered = false;
++	if (!mVariable.empty())
++		DataManager::SetValue(mVariable, mValue);
++	if (mAction)
++		mAction->doActions();
++	return true;
++}
++
++void GUIInput::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (isConditionTrue())
++		items.push_back({ this, KeyNavItem::FIELD, 0, true, mActionX, mActionY, mActionW, mActionH });
++}
++
++// If this field is in use already, a tap would only move its cursor
++bool GUIInput::SelectKeyNavItem(const KeyNavItem& item)
++{
++	if (!HasInputFocus)
++		ActionObject::SelectKeyNavItem(item);
++	return false;
++}
++
++void GUIKeyboard::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (!isConditionTrue())
++		return;
++
++	Layout& lay = layouts[currentLayout - 1];
++	int top = 0;
++	for (int row = 0; row < MAX_KEYBOARD_ROWS; ++row)
++	{
++		int left = 0;
++		for (int col = 0; col < MAX_KEYBOARD_KEYS; ++col)
++		{
++			const Key& key = lay.keys[row][col];
++			if (key.key != 0 || key.layout != 0)
++				items.push_back({ this, KeyNavItem::BUTTON, row * MAX_KEYBOARD_KEYS + col, true,
++					mRenderX + left, mRenderY + top, key.end_x - left, lay.row_end_y[row] - top });
++			left = key.end_x;
++		}
++		top = lay.row_end_y[row];
++	}
++}
++
++void GUIScrollList::GetKeyNavItems(std::vector<KeyNavItem>& items)
++{
++	if (!isConditionTrue())
++		return;
++
++	if (!allowSelection)
++	{
++		if (hasScroll)
++			items.push_back({ this, KeyNavItem::TEXT, 0, true, mRenderX, mRenderY, mRenderW, mRenderH });
++		return;
++	}
++
++	int width = mRenderW - (hasScroll ? mFastScrollW : 0);
++	int top = mRenderY + mHeaderH;
++	int count = GetItemCount();
++	for (int i = 0; i < count; i++)
++	{
++		int y = top + y_offset + (i - firstDisplayedItem) * actualItemHeight;
++		int center = y + actualItemHeight / 2;
++		bool visible = center >= top && center < mRenderY + mRenderH;
++		items.push_back({ this, KeyNavItem::ROW, i, visible, mRenderX, y, width, actualItemHeight });
++	}
++}
++
++void GUIScrollList::ShowKeyNavItem(const KeyNavItem& item)
++{
++	if (item.y < mRenderY + mHeaderH || item.y + item.h > mRenderY + mRenderH)
++		SetVisibleListLocation(item.index);
++}
++
++bool GUIScrollList::SelectKeyNavItem(const KeyNavItem& item)
++{
++	NotifySelect(item.index);
++	mUpdate = 1;
++	return false;
++}
++
++bool GUIScrollList::StepKeyNavItem(int steps)
++{
++	int old_first = firstDisplayedItem;
++	int old_offset = y_offset;
++	scrollingSpeed = 0;
++	y_offset += steps * std::max(GetDisplayItemCount() / 4, 1) * actualItemHeight;
++	HandleScrolling();
++	mUpdate = 1;
++	return firstDisplayedItem != old_first || y_offset != old_offset;
++}
++
++bool GUIFileSelector::SelectKeyNavItem(const KeyNavItem& item)
++{
++	std::string before, after;
++	DataManager::GetValue(mPathVar, before);
++	GUIScrollList::SelectKeyNavItem(item);
++	DataManager::GetValue(mPathVar, after);
++	return before != after;
++}
++
++bool GUIConsole::StepKeyNavItem(int steps)
++{
++	bool scrolled = GUIScrollList::StepKeyNavItem(steps);
++	scrollToEnd = steps < 0 && !scrolled; // at the end, show new lines again
++	return scrolled;
++}
++
++bool GUITerminal::UsesAllKeys(void)
++{
++	return isConditionTrue();
++}
+diff --git a/gui/keynav.hpp b/gui/keynav.hpp
+new file mode 100644
+index 0000000..af1b9f8
+--- /dev/null
++++ b/gui/keynav.hpp
+@@ -0,0 +1,64 @@
++/*
++	This file is part of TWRP/TeamWin Recovery Project.
++
++	TWRP is free software: you can redistribute it and/or modify
++	it under the terms of the GNU General Public License as published by
++	the Free Software Foundation, either version 3 of the License, or
++	(at your option) any later version.
++
++	TWRP is distributed in the hope that it will be useful,
++	but WITHOUT ANY WARRANTY; without even the implied warranty of
++	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++	GNU General Public License for more details.
++
++	You should have received a copy of the GNU General Public License
++	along with TWRP.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++// keynav.hpp - Use the GUI without touch: volume keys, power key, USB keyboard
++
++#ifndef _KEYNAV_HEADER_HPP
++#define _KEYNAV_HEADER_HPP
++
++class ActionObject;
++
++// A place on a page that can be reached with the keys
++struct KeyNavItem
++{
++	enum Kind {
++		BUTTON, // button, checkbox, key of the on-screen keyboard
++		ROW,    // row of a list
++		FIELD,  // text field
++		SWIPE,  // "swipe to ..." slider
++		VALUE,  // slider that sets a number
++		TEXT    // text that is too long for its place
++	};
++
++	ActionObject* object;
++	Kind kind;
++	int index;    // row of a list or key of a keyboard, otherwise 0
++	bool visible; // false if this row is scrolled out of its list
++	int x, y, w, h;
++};
++
++// Only the GUI thread may use this class
++class KeyNav
++{
++public:
++	// HandleKey - value is 1 for a press, 0 for a release, 2 for a repeat.
++	// The key is KEY_RESERVED if an input device is gone, see ev_get()
++	//  Return true if the key was used here and nobody else should see it
++	static bool HandleKey(int key, int value);
++
++	// Update - Called for each frame
++	//  Return 0 if nothing to update, >1 if full render required
++	static int Update(void);
++
++	// Render - Draw the frame around the current place
++	static void Render(void);
++
++	// IsKeyHeld - The main loop must not sleep while this is true
++	static bool IsKeyHeld(void);
++};
++
++#endif  // _KEYNAV_HEADER_HPP
+diff --git a/gui/objects.hpp b/gui/objects.hpp
+index 7ca15ed..141d9d6 100755
+--- a/gui/objects.hpp
++++ b/gui/objects.hpp
+@@ -33,6 +33,7 @@ using namespace rapidxml;
+ #include "../data.hpp"
+ #include "resources.hpp"
+ #include "pages.hpp"
++#include "keynav.hpp"
+ #include "../partitions.hpp"
+ #include "gui/placement.h"
+ 
+@@ -114,6 +115,25 @@ public:
+ 	//  Return 1 if this object handles the request, 0 if not
+ 	virtual int IsInRegion(int x, int y) { return ((x < mActionX || x >= mActionX + mActionW || y < mActionY || y >= mActionY + mActionH) ? 0 : 1); }
+ 
++	// The next functions are for using the GUI without touch, see keynav.hpp
++
++	// GetKeyNavItems - Add all places that can be selected with the keys
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items __unused) { }
++
++	// SelectKeyNavItem - One of these places was selected
++	//  Return true if the object shows a new list now, so that the first place is the next one
++	virtual bool SelectKeyNavItem(const KeyNavItem& item);
++
++	// ShowKeyNavItem - Scroll to this place if it is not visible
++	virtual void ShowKeyNavItem(const KeyNavItem& item __unused) { }
++
++	// StepKeyNavItem - Change a number by some steps (>0 is more) or scroll a text (>0 is up)
++	//  Return true if that was possible
++	virtual bool StepKeyNavItem(int steps __unused) { return false; }
++
++	// UsesAllKeys - Return true if a hardware keyboard should not move around on the page
++	virtual bool UsesAllKeys(void) { return false; }
++
+ protected:
+ 	int mActionX, mActionY, mActionW, mActionH;
+ };
+@@ -411,6 +431,8 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++
+ protected:
+ 	GUIImage* mButtonImg;
+ 	ImageResource* mButtonIcon;
+@@ -422,6 +444,7 @@ protected:
+ 	bool hasHighlightColor;
+ 	bool renderHighlight;
+ 	bool hasFill;
++	bool mKeyNav; // false if the keys should skip this button
+ 	COLOR mFillColor;
+ 	COLOR mHighlightColor;
+ 	Placement TextPlacement;
+@@ -450,6 +473,8 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++
+ protected:
+ 	ImageResource* mChecked;
+ 	ImageResource* mUnchecked;
+@@ -480,6 +505,11 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++	virtual bool SelectKeyNavItem(const KeyNavItem& item);
++	virtual void ShowKeyNavItem(const KeyNavItem& item);
++	virtual bool StepKeyNavItem(int steps);
++
+ 	// NotifyVarChange - Notify of a variable change
+ 	virtual int NotifyVarChange(const std::string& varName, const std::string& value);
+ 
+@@ -597,6 +627,8 @@ public:
+ 	virtual void RenderItem(size_t itemindex, int yPos, bool selected);
+ 	virtual void NotifySelect(size_t item_selected);
+ 
++	virtual bool SelectKeyNavItem(const KeyNavItem& item);
++
+ protected:
+ 	struct FileData {
+ 		std::string fileName;
+@@ -760,6 +792,8 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error (Return error to allow other handlers)
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual bool StepKeyNavItem(int steps);
++
+ 	// ScrollList interface
+ 	virtual size_t GetItemCount();
+ 	virtual void RenderItem(size_t itemindex, int yPos, bool selected);
+@@ -805,6 +839,8 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error (Return error to allow other handlers)
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual bool UsesAllKeys(void);
++
+ 	// NotifyKey - Notify of a key press
+ 	//  Return 0 on success (and consume key), >0 to pass key to next handler, and <0 on error
+ 	virtual int NotifyKey(int key, bool down);
+@@ -905,6 +941,11 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	// SetPageFocus - Notify when a page gains or loses focus
++	virtual void SetPageFocus(int inFocus);
++
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++
+ protected:
+ 	GUIAction* sAction;
+ 	GUIText* sSliderLabel;
+@@ -937,6 +978,8 @@ public:
+ 	virtual int SetRenderPos(int x, int y, int w = 0, int h = 0);
+ 	virtual void SetPageFocus(int inFocus);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++
+ protected:
+ 	struct Key
+ 	{
+@@ -1028,6 +1071,9 @@ public:
+ 	virtual int NotifyKey(int key, bool down);
+ 	virtual int NotifyCharInput(int ch);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++	virtual bool SelectKeyNavItem(const KeyNavItem& item);
++
+ protected:
+ 	virtual int GetSelection(int x, int y);
+ 
+@@ -1117,6 +1163,9 @@ public:
+ 	//  Return 0 on success, >0 to ignore remainder of touch, and <0 on error
+ 	virtual int NotifyTouch(TOUCH_STATE state, int x, int y);
+ 
++	virtual void GetKeyNavItems(std::vector<KeyNavItem>& items);
++	virtual bool StepKeyNavItem(int steps);
++
+ 	// Notify of a variable change
+ 	virtual int NotifyVarChange(const std::string& varName, const std::string& value);
+ 
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index d970fda..9477eed 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -52,6 +52,7 @@ extern "C" {
+ #include "rapidxml.hpp"
+ #include "objects.hpp"
+ #include "blanktimer.hpp"
++#include "keynav.hpp"
+ 
+ #include "../variables.h"
+ 
+@@ -1102,6 +1103,15 @@ std::string PageSet::GetCurrentPage() const
+ 	return mCurrentPage ? mCurrentPage->GetName() : "";
+ }
+ 
++std::string PageSet::GetActiveActions(std::vector<ActionObject*>& actions) const
++{
++	Page* page = mOverlays.empty() ? mCurrentPage : mOverlays.back();
++	if (!page)
++		return "";
++	actions = page->GetActions();
++	return page->GetName();
++}
++
+ int PageSet::Render(void)
+ {
+ 	int ret;
+@@ -1555,6 +1565,11 @@ std::string PageManager::GetCurrentPage()
+ 	return mCurrentSet ? mCurrentSet->GetCurrentPage() : "";
+ }
+ 
++std::string PageManager::GetActiveActions(std::vector<ActionObject*>& actions)
++{
++	return mCurrentSet ? mCurrentSet->GetActiveActions(actions) : "";
++}
++
+ int PageManager::ChangeOverlay(std::string name)
+ {
+ 	if (name.empty())
+@@ -1582,6 +1597,7 @@ int PageManager::Render(void)
+ 		return 0;
+ 
+ 	int res = (mCurrentSet ? mCurrentSet->Render() : -1);
++	KeyNav::Render();
+ 	if (mMouseCursor)
+ 		mMouseCursor->Render();
+ 	return res;
+@@ -1634,6 +1650,7 @@ void PageManager::LoadCursorData(xml_node<>* node)
+ 
+ int PageManager::Update(void)
+ {
++	int nav_res = KeyNav::Update(); // this can turn the screen off
+ 	if (blankTimer.isScreenOff())
+ 		return 0;
+ 
+@@ -1641,6 +1658,8 @@ int PageManager::Update(void)
+ 		return -2;
+ 
+ 	int res = (mCurrentSet ? mCurrentSet->Update() : -1);
++	if (nav_res > res)
++		res = nav_res;
+ 
+ 	if (mMouseCursor)
+ 	{
+diff --git a/gui/pages.hpp b/gui/pages.hpp
+index 7688604..248a838 100755
+--- a/gui/pages.hpp
++++ b/gui/pages.hpp
+@@ -81,6 +81,7 @@ public:
+ 	virtual ~Page();
+ 
+ 	std::string GetName(void)   { return mName; }
++	const std::vector<ActionObject*>& GetActions() const { return mActions; }
+ 
+ public:
+ 	virtual int Render(void);
+@@ -128,6 +129,9 @@ public:
+ 	int IsCurrentPage(Page* page);
+ 	std::string GetCurrentPage() const;
+ 
++	// Get all actions of the page or overlay that receives touches and keys, return its name
++	std::string GetActiveActions(std::vector<ActionObject*>& actions) const;
++
+ 	// These are routing routines
+ 	int Render(void);
+ 	int Update(void);
+@@ -171,6 +175,7 @@ public:
+ 	static int ChangeOverlay(std::string name);
+ 	static const ResourceManager* GetResources();
+ 	static std::string GetCurrentPage();
++	static std::string GetActiveActions(std::vector<ActionObject*>& actions);
+ 
+ 	// Helper to identify if a particular page is the active page
+ 	static int IsCurrentPage(Page* page);
+diff --git a/gui/scrolllist.cpp b/gui/scrolllist.cpp
+index cdc6c9e..33aba10 100755
+--- a/gui/scrolllist.cpp
++++ b/gui/scrolllist.cpp
+@@ -56,6 +56,7 @@ GUIScrollList::GUIScrollList(xml_node<>* node) : GUIObject(node)
+ 	ConvertStrToColor("white", &mFastScrollRectColor);
+ 	hasHighlightColor = false;
+ 	allowSelection = true;
++	hasScroll = false; // Render() sets this, but the keys can come first
+ 	selectedItem = NO_ITEM;
+ 
+ 	// Load header text
+diff --git a/gui/slider.cpp b/gui/slider.cpp
+index a183d28..1d85eab 100755
+--- a/gui/slider.cpp
++++ b/gui/slider.cpp
+@@ -175,6 +175,7 @@ int GUISlider::NotifyTouch(TOUCH_STATE state, int x, int y)
+ 	switch (state)
+ 	{
+ 	case TOUCH_START:
++		dragging = false; // a swipe with a key has no release if the page has changed
+ 		if (x >= mRenderX && x <= mRenderX + sTouchW &&
+ 			y >= mRenderY && y <= mRenderY + mRenderH)
+ 		{
+@@ -225,3 +226,9 @@ int GUISlider::NotifyTouch(TOUCH_STATE state, int x, int y)
+ 	}
+ 	return 0;
+ }
++
++// If the page changes during a swipe, the slider would stay where it was
++void GUISlider::SetPageFocus(int inFocus __unused)
++{
++	sCurTouchX = mRenderX;
++}
+diff --git a/gui/theme/common/portrait.xml b/gui/theme/common/portrait.xml
+index 8b5324b..0d066ae 100755
+--- a/gui/theme/common/portrait.xml
++++ b/gui/theme/common/portrait.xml
+@@ -1091,7 +1091,10 @@
+ 				<condition var1="tw_has_data_media" var2="1"/>
+ 				<placement x="%center_x%" y="%row18a_y%"/>
+ 				<text>{@format_data_btn=Format Data}</text>
+-				<action function="page">formatdata</action>
++				<actions>
++					<action function="set">tw_confirm_formatdata=</action>
++					<action function="page">formatdata</action>
++				</actions>
+ 			</button>
+ 
+ 			<button style="main_button_half_height">
+@@ -1274,7 +1277,7 @@
+ 			<action>
+ 				<condition var1="tw_confirm_formatdata" op="=" var2="yes"/>
+ 				<actions>
+-					<action function="set">tw_back=formatdata</action>
++					<action function="set">tw_back=wipe</action>
+ 					<action function="set">tw_action=wipe</action>
+ 					<action function="set">tw_action_param=DATAMEDIA</action>
+ 					<action function="set">tw_action_text1={@formatting_data=Formatting Data...}</action>
+@@ -5462,6 +5465,11 @@
+ 				<touch key="power+voldown"/>
+ 				<action function="screenshot"/>
+ 			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="overlay"/>
++			</action>
+ 		</page>
+ 
+ 		<page name="select_storage">
+@@ -5545,6 +5553,11 @@
+ 				<touch key="power+voldown"/>
+ 				<action function="screenshot"/>
+ 			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="overlay"/>
++			</action>
+ 		</page>
+ 
+ 		<page name="select_language">
+@@ -5628,6 +5641,11 @@
+ 				<touch key="power+voldown"/>
+ 				<action function="screenshot"/>
+ 			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="overlay"/>
++			</action>
+ 		</page>
+ 
+ 		<page name="decrypt_users">
+diff --git a/gui/theme/portrait_hdpi/ui.xml b/gui/theme/portrait_hdpi/ui.xml
+index 104c3f6..7601c16 100755
+--- a/gui/theme/portrait_hdpi/ui.xml
++++ b/gui/theme/portrait_hdpi/ui.xml
+@@ -252,7 +252,7 @@
+ 				<placement x="0" y="0"/>
+ 			</image>
+ 
+-			<button>
++			<button keynav="0">
+ 				<condition var1="tw_busy" var2="0"/>
+ 				<placement x="0" y="0"/>
+ 				<image resource="logo"/>
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index e497df6..6b19107 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -808,6 +808,15 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+     return 0;
+ }
+ 
++// An input device is gone, and the release of its keys can be lost with it
++static int report_lost_keys(struct input_event *ev)
++{
++    memset(ev, 0, sizeof(*ev));
++    ev->type = EV_KEY;
++    ev->code = KEY_RESERVED;
++    return 0;
++}
++
+ int ev_get(struct input_event *ev, int timeout_ms)
+ {
+     int r;
+@@ -825,6 +834,7 @@ int ev_get(struct input_event *ev, int timeout_ms)
+             ev_exit();
+             ev_init();
+             lastInputMTime = st.st_mtime;
++            return report_lost_keys(ev);
+         }
+         lastInputStat = curr;
+     }
+@@ -833,6 +843,11 @@ int ev_get(struct input_event *ev, int timeout_ms)
+ 
+     if(r > 0) {
+         for(n = 0; n < ev_count; n++) {
++            if(ev_fds[n].revents & (POLLHUP | POLLERR)) {
++                close(ev_fds[n].fd);
++                ev_fds[n].fd = -1; // poll() skips it from now on
++                return report_lost_keys(ev);
++            }
+             if(ev_fds[n].revents & POLLIN) {
+                 r = read(ev_fds[n].fd, ev, sizeof(*ev));
+                 if(r == sizeof(*ev)) {
+diff --git a/twrpinstall/twinstall.cpp b/twrpinstall/twinstall.cpp
+index 540f401..1237790 100755
+--- a/twrpinstall/twinstall.cpp
++++ b/twrpinstall/twinstall.cpp
+@@ -241,6 +241,7 @@ static int Run_Update_Binary(const char *path, int* wipe_cache, zip_type ztype)
+ int TWinstall_zip(const char* path, int* wipe_cache, bool check_for_digest) {
+ 	int ret_val, zip_verify = 1, unmount_system = 1;
+ 
++	DataManager::SetValue("tw_has_cancel", 0); // a sideload must not be cancelled any more
+ 	gui_msg(Msg("installing_zip=Installing zip file '{1}'")(path));
+ 	if (strlen(path) < 9 || strncmp(path, "/sideload", 9) != 0) {
+ 		string digest_str;

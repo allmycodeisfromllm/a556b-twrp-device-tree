@@ -214,6 +214,15 @@ def check_touch(report, tree, platform):
     report.check("touch firmware", problems, "/" + firmware)
 
 
+def check_without_touch(report, tree):
+    parts = (("system/bin/recovery", b"keynav_hold", "was built without the patch for the keys"),
+             ("init.recovery.s5e8845.rc", b"/usb_control/usb_sl 0\n", "does not unlock USB keyboards"),
+             ("system/bin/postscreenblank.sh", b"echo 1,0 ", "does not stop the touch chip"),
+             ("system/bin/postscreenunblank.sh", b"echo 2,1 ", "does not start the touch chip"))
+    problems = ["/%s %s" % (path, problem) for path, text, problem in parts if text not in content(tree, path)]
+    report.check("without touch", problems, "volume keys and USB keyboard; touch chip stops with the display")
+
+
 def check_services(report, tree):
     """Every program that an init file wants to run has to exist."""
     problems, services, started = [], set(), {}
@@ -278,6 +287,7 @@ def check_recovery(report, stock, new):
     check_slot(report, recovery)
     check_usb(report, recovery)
     check_touch(report, recovery, others["platform"])
+    check_without_touch(report, recovery)
     check_data_format(report, recovery)
     check_services(report, recovery)
     check_libraries(report, recovery)

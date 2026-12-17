@@ -75,14 +75,18 @@ def good_recovery():
         "init": "/system/bin/init",
         "sbin/sh": "/system/bin/sh",
         "system/bin/toybox": elf("libc.so"),
-        "system/bin/recovery": elf("libc.so", "libtwrpmtp-ffs.so", extra=b"This TWRP only uses slot A, ignoring slot\0"),
+        "system/bin/recovery": elf("libc.so", "libtwrpmtp-ffs.so", 
+                                    extra=b"This TWRP only uses slot A, ignoring slot\0keynav_hold\0"),
         "system/lib64/libc.so": elf(),
         "system/lib64/libtwrpmtp-ffs.so": elf("libc.so"),
         "system/etc/ueventd.rc": b"firmware_directories /etc/firmware/ /vendor/firmware/\n",
         "system/etc/init/hw/init.rc": b"service adbd /system/bin/adbd --root_seclabel=x\n"
                                       b"service fastbootd /system/bin/fastbootd\n",
         "init.recovery.service.rc": b"service recovery /system/bin/recovery\n",
-        "init.recovery.s5e8845.rc": b"on init\n    start watchdogd\nservice watchdogd /system/bin/watchdogd 10 20\n",
+        "init.recovery.s5e8845.rc": b"on init\n    start watchdogd\nservice watchdogd /system/bin/watchdogd 10 20\n"
+                                    b"on boot\n    write /sys/class/usb_notify/usb_control/usb_sl 0\n",
+        "system/bin/postscreenblank.sh": b"echo 1,0 > /sys/class/sec/tsp/enabled\n",
+        "system/bin/postscreenunblank.sh": b"echo 2,1 > /sys/class/sec/tsp/enabled\n",
         "init.recovery.usb.rc": b"setprop sys.usb.controller 13200000.dwc3\nmkdir /config/functions/ffs.mtp\n"
                                 b"on property:sys.usb.config=mtp,adb\n    start adbd\n",
         "prop.default": b"ro.debuggable=1\nexternal_storage.casefold.enabled=1\nexternal_storage.projid.enabled=1\n",
@@ -201,7 +205,7 @@ class Verify(unittest.TestCase):
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot_b", b"defaults")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot", b"slotselect")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"vbmeta_a", b"defaults")}), "vbmeta")
-        self.assertFails(build({"system/bin/recovery": elf("libc.so")}), "without the slot A patch")
+        self.assertFails(build({"system/bin/recovery": elf("libc.so", extra=b"keynav_hold")}), "without the slot A patch")
 
     def test_programs_that_could_use_slot_b(self):
         for name in verify.SLOT_PROGRAMS:
@@ -231,6 +235,14 @@ class Verify(unittest.TestCase):
 
     def test_touch_firmware_folder(self):
         self.assertFails(build({"system/etc/ueventd.rc": b"firmware_directories /etc/firmware/\n"}), "ueventd")
+
+    def test_use_without_touch(self):
+        program = elf("libc.so", extra=b"This TWRP only uses slot A")
+        self.assertFails(build({"system/bin/recovery": program}), "without the patch for the keys")
+        rules = good_recovery()["init.recovery.s5e8845.rc"]
+        self.assertFails(build({"init.recovery.s5e8845.rc": rules.replace(b"usb_sl 0", b"usb_sl 1")}), "USB keyboards")
+        self.assertFails(build({"system/bin/postscreenblank.sh": None}), "does not stop the touch chip")
+        self.assertFails(build({"system/bin/postscreenunblank.sh": b"echo 1,0 > x\n"}), "does not start the touch chip")
 
 
 if __name__ == "__main__":
