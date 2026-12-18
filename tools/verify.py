@@ -38,8 +38,10 @@ NEEDED = {
                "system/bin/fsck.fat system/bin/mkexfatfs system/bin/fsck.exfat",
 }
 # Commands that install zips for this phone call from a shell script.
-ZIP_COMMANDS = ("basename blockdev cat chmod cut dd echo expr getprop grep head kill mkdir mount readlink rm sed "
+ZIP_COMMANDS = ("basename blockdev cat chmod cut dd echo expr getprop grep head kill mkdir mount od readlink rm sed "
                 "sha256sum sleep sync tail test tr umount unzip wc").split()
+# They read vendor_boot with "dd iflag=skip_bytes,count_bytes". An older dd does not know these.
+ZIP_DD_OPTIONS = (b"skip_bytes", b"count_bytes")
 # Programs that could write to slot B or select it.
 SLOT_PROGRAMS = "bootctl fastbootd lptools update_engine update_engine_sideload update_verifier".split()
 # Android's libraries for talking to a boot control service. TWRP is linked to them, but they can
@@ -207,6 +209,10 @@ def check_needed(report, tree):
         missing = ["/%s is missing" % p for p in paths.split() if not resolve(tree, p)]
         report.check(purpose, missing, "%d files found" % len(paths.split()))
     missing = ["%s is missing" % c for c in ZIP_COMMANDS if not command(tree, c)]
+    dd = command(tree, "dd")
+    if dd:
+        missing += ["dd does not know iflag=%s" % option.decode() for option in ZIP_DD_OPTIONS
+                    if option not in content(tree, dd)]
     report.check("zip commands", missing, "%d commands found" % len(ZIP_COMMANDS))
 
 

@@ -82,7 +82,7 @@ def good_recovery():
     tree.update({
         "init": "/system/bin/init",
         "sbin/sh": "/system/bin/sh",
-        "system/bin/toybox": elf("libc.so"),
+        "system/bin/toybox": elf("libc.so", extra=b"iflag\0skip_bytes\0count_bytes\0"),
         "system/bin/recovery": elf("libc.so", "libtwrpmtp-ffs.so", extra=PROGRAM_TEXTS),
         "system/lib64/libc.so": elf(),
         "system/lib64/libtwrpmtp-ffs.so": elf("libc.so"),
@@ -207,6 +207,13 @@ class Verify(unittest.TestCase):
         self.assertFails(build({"system/bin/make_f2fs": None}), "/system/bin/make_f2fs is missing")
         self.assertFails(build({"system/bin/unzip": None}), "unzip is missing")
         self.assertFails(build({"system/bin/unzip": "nowhere"}), "unzip is missing")
+        self.assertFails(build({"system/bin/od": None}), "od is missing")
+        # The zips of the super kitchen read parts of vendor_boot with these options of dd
+        self.assertFails(build({"system/bin/toybox": elf("libc.so", extra=b"skip_bytes\0")}), "dd does not know iflag=count_bytes")
+        self.assertFails(build({"system/bin/toybox": elf("libc.so")}),
+                         "dd does not know iflag=skip_bytes", "dd does not know iflag=count_bytes")
+        own = build({"system/bin/dd": elf("libc.so", extra=b"count_bytes\0")})         # a dd of its own, not toybox's
+        self.assertFails(own, "dd does not know iflag=skip_bytes")
         self.assertFails(build({"system/lib64/libextra.so": elf("libgone.so")}), "needs libgone.so")
 
     def test_slot_b(self):
@@ -274,7 +281,7 @@ class Verify(unittest.TestCase):
         self.assertFails(image[:len(image) // 2], "cut off")
         fstab = good_recovery()["system/etc/recovery.fstab"]
         self.assertFails(build({"system/etc/recovery.fstab": fstab + b"\xff\xfe\n"}), "a file in the image is damaged")
-        self.assertFails(build({"system/bin/toybox": elf("libc.so")[:20]}), "a file in the image is damaged")
+        self.assertFails(build({"system/lib64/libc.so": elf()[:20]}), "a file in the image is damaged")
         vb = imagelib.parse(image)
         parts = [(f.type, b"", b"not a ramdisk" if f.type == RECOVERY else f.data) for f in vb.fragments]
         self.assertFails(vendor_boot(parts), "names, types or order", "not legacy LZ4")
