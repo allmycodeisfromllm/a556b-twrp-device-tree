@@ -1278,6 +1278,26 @@ index a183d28..1d85eab 100755
 +{
 +	sCurTouchX = mRenderX;
 +}
+diff --git a/gui/theme/common/languages/en.xml b/gui/theme/common/languages/en.xml
+index e284006..0204f98 100755
+--- a/gui/theme/common/languages/en.xml
++++ b/gui/theme/common/languages/en.xml
+@@ -420,6 +420,7 @@
+ 		<string name="part_sd_complete">Partitioning Complete</string>
+ 		<string name="swipe_to_unlock">Swipe to Unlock</string>
+ 		<string name="swipe_unlock">   Unlock</string>
++		<string name="keynav_hold">Hold the power key</string>
+ 		<string name="fm_hdr">File Manager</string>
+ 		<string name="fm_sel_file">Select a File or Folder</string>
+ 		<string name="fm_type_folder">Folder</string>
+@@ -676,6 +677,7 @@
+ 		<string name="ors_complete">OpenRecoveryScript Complete</string>
+ 		<string name="check_for_digest" version="2">Checking for Digest file...</string>
+ 		<string name="invalid_zip_format">Invalid zip file format!</string>
++		<string name="flash_ab_refused">This zip is a payload.bin update. It would be written to slot B, which this TWRP never uses.</string>
+ 		<string name="fail_sysmap">Failed to map file '{1}'</string>
+ 		<string name="verify_zip_sig">Verifying zip signature...</string>
+ 		<string name="verify_zip_fail">Zip signature verification failed!</string>
 diff --git a/gui/theme/common/portrait.xml b/gui/theme/common/portrait.xml
 index 8b5324b..0d066ae 100755
 --- a/gui/theme/common/portrait.xml

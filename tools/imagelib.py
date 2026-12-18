@@ -7,6 +7,7 @@ Layout, every part starts on a page boundary:
 Samsung's signature and the AVB footer behind the bootconfig are not part of the
 image. An unlocked bootloader needs neither of them.
 """
+import re
 import stat
 import struct
 import subprocess
@@ -132,33 +133,93 @@ class Node:
         return self.data.decode()
 
 
+LZ4_LEGACY = b"\x02\x21\x4c\x18"
+LZ4_BLOCK = 8 << 20     # what "lz4 -l" puts into one block, and all the room the kernel has for one
+
+
 def decompress(data):
-    """Samsung and TWRP both use the legacy LZ4 format for ramdisks."""
-    if data[:4] != b"\x02\x21\x4c\x18":
+    """Samsung and TWRP both use the legacy LZ4 format for ramdisks.
+
+    The kernel knows no other format. It reads block after block, a length and that many bytes,
+    until the ramdisk ends. So nothing else may be in here, even if the lz4 command would skip it:
+    the kernel would stop there, and the ramdisks behind this one would be lost.
+    """
+    if data[:4] != LZ4_LEGACY:
         raise ImageError("the ramdisk is not legacy LZ4 (%s)" % data[:4].hex())
-    run = subprocess.run(["lz4", "-dc"], input=data, capture_output=True, check=False)
-    if run.returncode or not run.stdout:
-        raise ImageError("lz4 cannot unpack the ramdisk: %s" % run.stderr.decode(errors="replace").strip())
-    return run.stdout
+    blocks, pos = [], 4
+    while pos < len(data):
+        size, = struct.unpack_from("<I", data + bytes(4), pos)
+        block = data[pos + 4:pos + 4 + size]
+        if size == 0 or len(block) != size:
+            raise ImageError("the LZ4 ramdisk has something else than blocks at offset %d" % pos)
+        run = subprocess.run(["lz4", "-dc"], input=LZ4_LEGACY + data[pos:pos + 4] + block, capture_output=True, check=False)
+        if run.returncode or not run.stdout:
+            raise ImageError("lz4 cannot unpack the block at offset %d of the ramdisk: %s"
+                             % (pos, run.stderr.decode(errors="replace").strip()))
+        if len(run.stdout) > LZ4_BLOCK:
+            raise ImageError("the LZ4 block at offset %d unpacks to more than 8 MiB" % pos)
+        blocks.append(run.stdout)
+        pos += 4 + size
+    if not blocks:
+        raise ImageError("the LZ4 ramdisk is empty")
+    return b"".join(blocks)
+
+
+@dataclass
+class Entry:
+    name: str           # as stored
+    fields: tuple       # the 13 numbers of the header: 1 mode, 2 uid, 3 gid, 5 time, 6 size of the data
+    data: bytes
+    raw: bytes          # the whole entry as stored, with its padding
+
+    @property
+    def path(self):
+        """Without a leading slash or "./"."""
+        return "/".join(p for p in self.name.split("/") if p not in ("", "."))
+
+
+CPIO_HEADER = re.compile(rb"070701[0-9A-Fa-f]{104}")    # the kernel reads nothing else as numbers
+
+
+def cpio_entries(archive):
+    """The entries of a newc archive in their order, the trailer last, and the bytes behind it."""
+    entries, pos = [], 0
+    while True:
+        header = archive[pos:pos + 110]
+        if not CPIO_HEADER.fullmatch(header):
+            raise ImageError("damaged cpio archive at offset %d" % pos)
+        fields = tuple(int(header[6 + 8 * i:14 + 8 * i], 16) for i in range(13))
+        stored = archive[pos + 110:pos + 110 + fields[11]]
+        start = _round_up(pos + 110 + fields[11], 4)
+        end = _round_up(start + fields[6], 4)
+        if start + fields[6] > len(archive):
+            raise ImageError("the cpio archive is cut off")
+        try:
+            if stored[-1:] != b"\0" or b"\0" in stored[:-1]:
+                raise ValueError
+            name = stored[:-1].decode()
+        except ValueError:                      # also a name that is not UTF-8
+            raise ImageError("damaged name in the cpio archive at offset %d" % pos) from None
+        entries.append(Entry(name, fields, archive[start:start + fields[6]], archive[pos:end]))
+        pos = end
+        if name == "TRAILER!!!":
+            return entries, archive[pos:]
+
+
+def read_archive(archive):
+    """The entries of a ramdisk as the kernel unpacks it: one archive, then nothing but zeros, and
+    a length that is a multiple of 4. Otherwise the kernel refuses the ramdisk that follows."""
+    entries, rest = cpio_entries(archive)
+    if rest.strip(b"\0"):
+        raise ImageError("other data behind the end of the cpio archive")
+    if len(rest) % 4:
+        raise ImageError("the length of the cpio archive is no multiple of 4")
+    return entries
 
 
 def read_cpio(archive):
     """All entries of a newc archive as {path: Node}, without a leading slash."""
-    nodes, pos = {}, 0
-    while True:
-        if archive[pos:pos + 6] not in (b"070701", b"070702"):
-            raise ImageError("damaged cpio archive at offset %d" % pos)
-        field = [int(archive[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
-        _ino, mode, uid, gid, _links, _time, size = field[:7]
-        name_size = field[11]
-        name = archive[pos + 110:pos + 110 + name_size - 1].decode()
-        start = _round_up(pos + 110 + name_size, 4)
-        if name == "TRAILER!!!":
-            return nodes
-        path = "/".join(p for p in name.split("/") if p not in ("", "."))
-        if path:
-            nodes[path] = Node(mode, uid, gid, archive[start:start + size])
-        pos = _round_up(start + size, 4)
+    return {e.path: Node(e.fields[1], e.fields[2], e.fields[3], e.data) for e in read_archive(archive)[:-1] if e.path}
 
 
 def load_ramdisk(data):

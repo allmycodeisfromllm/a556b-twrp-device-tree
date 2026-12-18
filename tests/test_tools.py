@@ -35,8 +35,12 @@ def cpio(tree):
     return out
 
 
+def pack(archive):
+    return subprocess.run(["lz4", "-l", "-c"], input=archive, stdout=subprocess.PIPE, check=True).stdout
+
+
 def ramdisk(tree):
-    return subprocess.run(["lz4", "-l", "-c"], input=cpio(tree), stdout=subprocess.PIPE, check=True).stdout
+    return pack(cpio(tree))
 
 
 def vendor_boot(fragments, dtb=b"D" * 3000, bootconfig=b"buildtime_bootconfig=enable\n"):
@@ -68,6 +72,10 @@ def elf(*libraries, extra=b""):
     return header + load + dyn + dynamic + strings + extra
 
 
+PROGRAM_TEXTS = (b"This TWRP only uses slot A, ignoring slot\0keynav_hold\0Display power off and on once, the touch"
+                 b"\0Touchscreen off by default, \"Use the touchscreen\"\0")
+
+
 def good_recovery():
     tree = {p: b"x" for paths in verify.NEEDED.values() for p in paths.split()}
     tree.update({"system/bin/" + c: "toybox" for c in verify.ZIP_COMMANDS})
@@ -75,18 +83,20 @@ def good_recovery():
         "init": "/system/bin/init",
         "sbin/sh": "/system/bin/sh",
         "system/bin/toybox": elf("libc.so"),
-        "system/bin/recovery": elf("libc.so", "libtwrpmtp-ffs.so", 
-                                    extra=b"This TWRP only uses slot A, ignoring slot\0keynav_hold\0"),
+        "system/bin/recovery": elf("libc.so", "libtwrpmtp-ffs.so", extra=PROGRAM_TEXTS),
         "system/lib64/libc.so": elf(),
         "system/lib64/libtwrpmtp-ffs.so": elf("libc.so"),
+        "system/lib64/libminuitwrp.so": elf("libc.so", extra=b"Found touchscreen '%s'\n\0"),
         "system/etc/ueventd.rc": b"firmware_directories /etc/firmware/ /vendor/firmware/\n",
         "system/etc/init/hw/init.rc": b"service adbd /system/bin/adbd --root_seclabel=x\n"
                                       b"service fastbootd /system/bin/fastbootd\n",
         "init.recovery.service.rc": b"service recovery /system/bin/recovery\n",
         "init.recovery.s5e8845.rc": b"on init\n    start watchdogd\nservice watchdogd /system/bin/watchdogd 10 20\n"
                                     b"on boot\n    write /sys/class/usb_notify/usb_control/usb_sl 0\n",
-        "system/bin/postscreenblank.sh": b"echo 1,0 > /sys/class/sec/tsp/enabled\n",
-        "system/bin/postscreenunblank.sh": b"echo 2,1 > /sys/class/sec/tsp/enabled\n",
+        "system/bin/postscreenblank.sh": b"echo 0 2>/dev/null > /sys/devices/platform/goodix_ts.0/esd_info\n",
+        "system/bin/postscreenunblank.sh": b"echo 1 2>/dev/null > /sys/devices/platform/goodix_ts.0/esd_info\n",
+        "twres/portrait.xml": b'<listitem name="x"><data variable="tw_use_touch"/></listitem>',
+        "twres/languages/en.xml": b'<string name="use_touch_chk">Use the touchscreen</string>',
         "init.recovery.usb.rc": b"setprop sys.usb.controller 13200000.dwc3\nmkdir /config/functions/ffs.mtp\n"
                                 b"on property:sys.usb.config=mtp,adb\n    start adbd\n",
         "prop.default": b"ro.debuggable=1\nexternal_storage.casefold.enabled=1\nexternal_storage.projid.enabled=1\n",
@@ -205,7 +215,8 @@ class Verify(unittest.TestCase):
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot_b", b"defaults")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"boot", b"slotselect")}), "slot B")
         self.assertFails(build({"system/etc/recovery.fstab": fstab + line % (b"vbmeta_a", b"defaults")}), "vbmeta")
-        self.assertFails(build({"system/bin/recovery": elf("libc.so", extra=b"keynav_hold")}), "without the slot A patch")
+        program = elf("libc.so", extra=PROGRAM_TEXTS.replace(b"only uses slot A", b""))
+        self.assertFails(build({"system/bin/recovery": program}), "without the slot A patch")
 
     def test_programs_that_could_use_slot_b(self):
         for name in verify.SLOT_PROGRAMS:
@@ -237,12 +248,251 @@ class Verify(unittest.TestCase):
         self.assertFails(build({"system/etc/ueventd.rc": b"firmware_directories /etc/firmware/\n"}), "ueventd")
 
     def test_use_without_touch(self):
-        program = elf("libc.so", extra=b"This TWRP only uses slot A")
+        program = elf("libc.so", extra=PROGRAM_TEXTS.replace(b"keynav_hold", b""))
         self.assertFails(build({"system/bin/recovery": program}), "without the patch for the keys")
         rules = good_recovery()["init.recovery.s5e8845.rc"]
         self.assertFails(build({"init.recovery.s5e8845.rc": rules.replace(b"usb_sl 0", b"usb_sl 1")}), "USB keyboards")
-        self.assertFails(build({"system/bin/postscreenblank.sh": None}), "does not stop the touch chip")
-        self.assertFails(build({"system/bin/postscreenunblank.sh": b"echo 1,0 > x\n"}), "does not start the touch chip")
+
+    def test_touch(self):
+        for text, problem in ((b"Display power off and on once", "without the patch for touch from the start"),
+                              (b"Touchscreen off by default", "with touch on from the start")):
+            program = elf("libc.so", extra=PROGRAM_TEXTS.replace(text, b""))
+            self.assertFails(build({"system/bin/recovery": program}), problem)
+        self.assertFails(build({"system/lib64/libminuitwrp.so": elf("libc.so")}), "cannot tell the touchscreen")
+        self.assertFails(build({"twres/portrait.xml": b"<pages/>"}), "no box for the touchscreen")
+        self.assertFails(build({"twres/languages/en.xml": b"<strings/>"}), "no text for the box")
+        self.assertFails(build({"system/bin/postscreenblank.sh": None}), "does not pause the check")
+        resume = good_recovery()["system/bin/postscreenunblank.sh"]
+        self.assertFails(build({"system/bin/postscreenblank.sh": resume}), "does not pause the check")
+        self.assertFails(build({"system/bin/postscreenunblank.sh": b"exit 0\n"}), "does not resume the check")
+        # what builds 4 and 5 did: after that the chip sent nothing until the display power was off and on
+        old = b"echo 2,1 > /sys/class/sec/tsp/enabled\n"
+        self.assertFails(build({"system/bin/postscreenunblank.sh": resume + old}), "switches the touch chip off")
+
+    def test_unreadable_images(self):
+        image = build()
+        self.assertFails(image[:len(image) // 2], "cut off")
+        fstab = good_recovery()["system/etc/recovery.fstab"]
+        self.assertFails(build({"system/etc/recovery.fstab": fstab + b"\xff\xfe\n"}), "a file in the image is damaged")
+        self.assertFails(build({"system/bin/toybox": elf("libc.so")[:20]}), "a file in the image is damaged")
+        vb = imagelib.parse(image)
+        parts = [(f.type, b"", b"not a ramdisk" if f.type == RECOVERY else f.data) for f in vb.fragments]
+        self.assertFails(vendor_boot(parts), "names, types or order", "not legacy LZ4")
+
+
+# ---------------------------------------------------------------- other kernel modules
+
+DLKM_TREE = {"lib/modules/ufs.ko": b"Samsung's ufs", "lib/modules/usb_notifier.ko": b"Samsung's notifier",
+             "lib/modules/pdic.ko": b"Samsung's pdic!", "lib/modules/modules.dep": b"usb_notifier.ko: pdic.ko\n",
+             "lib/modules/modules.load": b"ufs.ko\npdic.ko\nusb_notifier.ko\n"}
+STOCK_M = vendor_boot([
+    (PLATFORM, b"", ramdisk({TOUCH: b"touch firmware", "first_stage_ramdisk/fstab.s5e8845": b"fstab"})),
+    (DLKM, b"dlkm", ramdisk(DLKM_TREE)),
+    (RECOVERY, b"recovery", ramdisk({"init": b"Samsung's recovery"})),
+])
+NEW = {"usb_notifier.ko": b"a notifier that leaves USB alone...", "pdic.ko": b"another pdic"}
+
+
+def sums(modules):
+    return "".join("%s  %s\n" % (hashlib.sha256(data).hexdigest(), name) for name, data in sorted(modules.items()))
+
+
+def swapped(changes=None, modules=NEW):
+    """The dlkm archive with the new modules, and with other changes. None removes a file."""
+    tree = dict(DLKM_TREE, **{"lib/modules/" + name: data for name, data in modules.items()})
+    for path, value in (changes or {}).items():
+        if value is None:
+            del tree[path]
+        else:
+            tree[path] = value
+    return cpio(tree)
+
+
+def with_dlkm(archive):
+    """A finished image whose dlkm ramdisk is this archive."""
+    vb = imagelib.parse(build(stock=STOCK_M))
+    return vendor_boot([(f.type, f.entry[12:44].rstrip(b"\0"), pack(archive) if f.type == DLKM else f.data)
+                        for f in vb.fragments])
+
+
+def patched(archive, path, offset, new):
+    """The archive with other bytes in the entry of path: offset counts from the start of its header,
+    a negative one from the end of its data."""
+    entries, _ = imagelib.cpio_entries(archive)
+    start = 0
+    for entry in entries:
+        if entry.path == path:
+            name_end = 110 + entry.fields[11]
+            at = start + (offset if offset >= 0 else name_end + (-name_end % 4) + len(entry.data) + offset + 1)
+            return archive[:at] + new + archive[at + len(new):]
+        start += len(entry.raw)
+    raise KeyError(path)
+
+
+class Modules(unittest.TestCase):
+    def report(self, archive, modules=NEW, listed=None):
+        return verify.run(STOCK_M, with_dlkm(archive), hashlib.sha256(STOCK_M).hexdigest(), modules, listed)
+
+    def assertFails(self, report, *expected):
+        self.assertFalse(report.ok)
+        problems = [line for line in report.lines if line.startswith("        - ")]
+        self.assertEqual(len(problems), len(expected), report.text())
+        for text, line in zip(expected, problems):
+            self.assertIn(text, line)
+
+    def test_swapped_modules(self):
+        report = self.report(swapped(), listed=sums(NEW))
+        self.assertTrue(report.ok, report.text())
+        self.assertIn("Samsung's archive of 7 entries with 2 other modules", report.text())
+        for name, data in NEW.items():
+            self.assertIn("          %-22s sha256 %s" % (name, hashlib.sha256(data).hexdigest()[:16]), report.text())
+        self.assertTrue(self.report(swapped()).ok)                              # no SHA256SUMS is fine too
+        self.assertTrue(self.report(swapped() + bytes(300)).ok)                 # zeros behind the archive
+        lower = patched(swapped(), "lib/modules/pdic.ko", 6 + 48, b"%08x" % len(NEW["pdic.ko"]))
+        self.assertNotEqual(lower, swapped())                                   # the size in small letters
+        self.assertTrue(self.report(lower).ok)
+
+    def test_without_the_option_only_stock_passes(self):
+        report = verify.run(STOCK_M, with_dlkm(swapped()), hashlib.sha256(STOCK_M).hexdigest())
+        self.assertFails(report, "differs from stock")
+        self.assertTrue(verify.run(STOCK_M, build(stock=STOCK_M), hashlib.sha256(STOCK_M).hexdigest()).ok)
+
+    def test_modules_that_are_not_in_the_image(self):
+        self.assertFails(self.report(cpio(DLKM_TREE)), "/lib/modules/pdic.ko is not the given module",
+                         "/lib/modules/usb_notifier.ko is not the given module")
+        self.assertFails(self.report(swapped(modules={"pdic.ko": NEW["pdic.ko"]})),
+                         "/lib/modules/usb_notifier.ko is not the given module")
+        same = dict(NEW, **{"pdic.ko": DLKM_TREE["lib/modules/pdic.ko"]})
+        self.assertFails(self.report(swapped(modules=same), same), "/lib/modules/pdic.ko is Samsung's module")
+        more = dict(NEW, **{"new.ko": b"a module that Samsung does not have"})
+        self.assertFails(self.report(swapped(), more), "/lib/modules/new.ko is in Samsung's dlkm ramdisk 0 times")
+        self.assertFails(self.report(swapped(), {}), "no modules given")
+
+    def test_anything_else_changed(self):
+        self.assertFails(self.report(swapped({"lib/modules/modules.dep": b"usb_notifier.ko:\n"})),
+                         "/lib/modules/modules.dep differs from stock")
+        self.assertFails(self.report(swapped({"lib/modules/ufs.ko": b"another ufs"})), "/lib/modules/ufs.ko differs")
+        self.assertFails(self.report(swapped({"lib/modules/extra.ko": b"one more"})), "other files or another order")
+        self.assertFails(self.report(swapped({"lib/modules/modules.load": None})), "other files or another order")
+        self.assertFails(self.report(swapped() + b"more"), "other data behind the end")
+        # The kernel wants the next ramdisk to start at a multiple of 4
+        for extra in (1, 2, 3, 301):
+            self.assertFails(self.report(swapped() + bytes(extra)), "no multiple of 4")
+
+    def test_changed_entry_of_a_module(self):
+        archive = swapped()
+        mode = patched(archive, "lib/modules/pdic.ko", 6 + 8, b"000081A4")          # 0644 instead of 0755
+        self.assertFails(self.report(mode), "/lib/modules/pdic.ko: mode, owner or time differ")
+        owner = patched(archive, "lib/modules/pdic.ko", 6 + 16, b"000003E8")
+        self.assertFails(self.report(owner), "/lib/modules/pdic.ko: mode, owner or time differ")
+        self.assertEqual(len(NEW["usb_notifier.ko"]) % 4, 3)                         # so one byte of padding follows
+        hidden = patched(archive, "lib/modules/usb_notifier.ko", -1, b"!")
+        self.assertNotEqual(hidden, archive)
+        self.assertEqual(imagelib.read_cpio(hidden), imagelib.read_cpio(archive))
+        self.assertFails(self.report(hidden), "/lib/modules/usb_notifier.ko is stored in another way")
+        mode = patched(archive, "lib/modules/ufs.ko", 6 + 8, b"000081A4")
+        self.assertFails(self.report(mode), "/lib/modules/ufs.ko differs from stock")
+        # The same number in small letters: nothing that this tool or the kernel would read differently,
+        # but only the size of a module may be written anew
+        small = patched(archive, "lib/modules/pdic.ko", 6 + 8, b"000081ed")
+        self.assertEqual(imagelib.read_cpio(small), imagelib.read_cpio(archive))
+        self.assertFails(self.report(small), "/lib/modules/pdic.ko is stored in another way")
+
+    def test_wrong_size_of_a_module(self):
+        """The size in the header decides what the kernel unpacks. The rest of the bytes can look right."""
+        zeros = {"usb_notifier.ko": NEW["usb_notifier.ko"], "pdic.ko": b"a pdic that ends in zeros\0\0\0"}
+        self.assertEqual(len(zeros["pdic.ko"]) % 4, 0)
+        archive = swapped(modules=zeros)
+        self.assertTrue(self.report(archive, zeros).ok)
+        short = patched(archive, "lib/modules/pdic.ko", 6 + 48, b"%08X" % (len(zeros["pdic.ko"]) - 3))
+        self.assertFails(self.report(short, zeros), "/lib/modules/pdic.ko is not the given module")
+        long = patched(swapped(), "lib/modules/usb_notifier.ko", 6 + 48, b"%08X" % (len(NEW["usb_notifier.ko"]) + 1))
+        self.assertFails(self.report(long), "/lib/modules/usb_notifier.ko is not the given module")
+
+    def test_headers_that_the_kernel_reads_differently(self):
+        archive = swapped()
+        self.assertFails(self.report(patched(archive, "lib/modules/pdic.ko", 0, b"070702")), "damaged cpio archive")
+        self.assertFails(self.report(patched(archive, "lib/modules/pdic.ko", 6 + 8, b" 00081ED")), "damaged cpio archive")
+        self.assertFails(self.report(patched(archive, "lib/modules/pdic.ko", 6 + 8, b"0x0081ED")), "damaged cpio archive")
+
+    def test_more_than_the_blocks_of_one_ramdisk(self):
+        """The lz4 command skips or unpacks these, the kernel stops at them."""
+        vb = imagelib.parse(build(stock=STOCK_M))
+        for extra in (b"\x50\x2a\x4d\x18" + struct.pack("<I", 8) + b"12345678",
+                      subprocess.run(["lz4", "-c"], input=b"", stdout=subprocess.PIPE, check=True).stdout,
+                      pack(bytes(8))):
+            image = vendor_boot([(f.type, f.entry[12:44].rstrip(b"\0"), pack(swapped()) + extra if f.type == DLKM else f.data)
+                                 for f in vb.fragments])
+            report = verify.run(STOCK_M, image, hashlib.sha256(STOCK_M).hexdigest(), NEW, None)
+            self.assertFails(report, "something else than blocks")
+
+    def test_sha256sums(self):
+        wrong = sums(dict(NEW, **{"pdic.ko": b"what was built"}))
+        self.assertFails(self.report(swapped(), listed=wrong), "pdic.ko is not the file that SHA256SUMS lists")
+        self.assertFails(self.report(swapped(), listed=sums({"pdic.ko": NEW["pdic.ko"]})), "usb_notifier.ko is not the file")
+        binary = sums(NEW).replace("  ", " *")
+        self.assertTrue(self.report(swapped(), listed=binary).ok)
+        other = "".join("%s  ./%s\n" % (line.split()[0].upper(), line.split()[1]) for line in sums(NEW).splitlines())
+        self.assertTrue(self.report(swapped(), listed=other + "0123  README.txt\n").ok)
+        # A folder that lacks a listed module: the image would pass with fewer modules than were built
+        one = {"pdic.ko": NEW["pdic.ko"]}
+        self.assertFails(self.report(swapped(modules=one), one, sums(NEW)), "SHA256SUMS lists usb_notifier.ko")
+
+    def test_folder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in NEW.items():
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+            with open(os.path.join(folder, "README.txt"), "w") as f:
+                f.write("not a module\n")
+            self.assertEqual(verify.read_modules(folder), (NEW, None))
+            with open(os.path.join(folder, "SHA256SUMS"), "w") as f:
+                f.write(sums(NEW))
+            self.assertEqual(verify.read_modules(folder), (NEW, sums(NEW)))
+        tool = os.path.join(os.path.dirname(__file__), "..", "tools", "verify.py")
+        for folder in ("", "/nonexistent/folder"):          # an empty variable in a script must not mean "no modules"
+            run = subprocess.run([sys.executable, tool, "stock.img", "image.img", "--modules", folder],
+                                 capture_output=True, check=False)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn(b"is not a folder", run.stderr)
+
+
+class Archive(unittest.TestCase):
+    def test_entries_keep_their_order(self):
+        archive = cpio({"b": b"12345", "a/c": "b", "a/d": None})
+        entries, rest = imagelib.cpio_entries(archive + bytes(8))
+        self.assertEqual([e.name for e in entries], ["a", "a/c", "a/d", "b", "TRAILER!!!"])
+        self.assertEqual(b"".join(e.raw for e in entries), archive)
+        self.assertEqual((entries[3].data, entries[3].fields[6], rest), (b"12345", 5, bytes(8)))
+        self.assertEqual(sorted(imagelib.read_cpio(archive)), ["a", "a/c", "a/d", "b"])
+
+    def test_damaged_archives(self):
+        archive = cpio({"file": b"content"})
+        for bad in (b"", b"07070X" + archive[6:], archive[:6] + b"zzzzzzzz" + archive[14:], archive[:-130],
+                    archive[:110] + b"\xff" + archive[111:], b"070702" + archive[6:],
+                    archive[:54] + b"-0000070" + archive[62:],             # a negative size once made this loop forever
+                    archive[:94] + b"-0000001" + archive[102:], archive[:14] + b"+00081ED" + archive[22:],
+                    archive[:112] + b"\0" + archive[113:],                  # the name ends early
+                    archive[:114] + b"e" + archive[115:]):                  # the name does not end
+            with self.assertRaises(imagelib.ImageError):
+                imagelib.cpio_entries(bad)
+        self.assertEqual(sorted(imagelib.read_cpio(archive + bytes(8))), ["file"])
+        for bad in (archive + b"junk", archive + bytes(2), archive + archive):
+            with self.assertRaises(imagelib.ImageError):
+                imagelib.read_cpio(bad)
+
+    def test_ramdisk_blocks(self):
+        big = os.urandom(1 << 20) * 9 + b"the end"                         # more than one block of 8 MiB
+        packed = pack(big)
+        self.assertLess(struct.unpack_from("<I", packed, 4)[0] + 8, len(packed))     # so a second block follows
+        self.assertEqual(imagelib.decompress(packed), big)
+        self.assertEqual(imagelib.decompress(pack(b"x")), b"x")
+        modern = subprocess.run(["lz4", "-c"], input=b"x", stdout=subprocess.PIPE, check=True).stdout
+        for bad in (b"", modern, packed[:-1], packed[:4], packed + b"\0", packed + bytes(4), packed + modern,
+                    packed + pack(b"x"), packed[:4] + struct.pack("<I", 5) + b"12345"):
+            with self.assertRaises(imagelib.ImageError):
+                imagelib.decompress(bad)
 
 
 if __name__ == "__main__":

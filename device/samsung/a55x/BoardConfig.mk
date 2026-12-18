@@ -60,6 +60,9 @@ TW_FRAMERATE := 60
 TW_Y_OFFSET := 92
 TW_H_OFFSET := -92
 TW_SCREEN_BLANK_ON_BOOT := true
+# Touch does nothing until "Use the touchscreen" is ticked in the settings, which the keys can do.
+# A cracked or cheap replacement screen can tap by itself. tools/verify.py insists on this line.
+TW_TOUCH_OFF_BY_DEFAULT := true
 
 # 255 is the normal maximum of the panel, everything above is sunlight mode.
 TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel/brightness"

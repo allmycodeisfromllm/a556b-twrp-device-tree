@@ -1,0 +1,254 @@
+TWRP for the SM-A556B: the touchscreen is off until it is switched on.
+
+A cracked screen, or a cheap replacement, can tap by itself, and TWRP has buttons that wipe the
+phone. With TW_TOUCH_OFF_BY_DEFAULT := true the touchscreen does nothing until "Use the touchscreen"
+is ticked in the settings, which the keys can do.
+
+While it is off, nothing that a touchscreen sends counts: not a touch, and not the key codes that
+its driver sends along with one, like BTN_TOUCH. To TWRP those are keys like any other, and each
+would keep the screen on. So ev_get() now tells where an event came from. Keys and mice go on
+working.
+
+Two things in ev_get() that could get in the way of that:
+- TWRP took the SYN_REPORT of any device for the end of a touch, until the first finger had gone
+  up. So a key press clicked on whatever a finger, or a broken screen, was holding down. Now only
+  devices with touch positions end a touch.
+- After a change in /dev/input the table of devices is filled again, but a place in it kept the
+  "ignored" mark of the device that had it before. That could silence another device, also the
+  keys.
+
+Without the flag touch is on as before, and the new box can switch it off.
+
+diff --git a/Android.mk b/Android.mk
+index 383adca..f42207b 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -239,6 +239,9 @@ endif
+ ifneq ($(TW_NO_SCREEN_TIMEOUT),)
+     LOCAL_CFLAGS += -DTW_NO_SCREEN_TIMEOUT
+ endif
++ifeq ($(TW_TOUCH_OFF_BY_DEFAULT), true)
++    LOCAL_CFLAGS += -DTW_TOUCH_OFF_BY_DEFAULT
++endif
+ ifeq ($(BOARD_HAS_NO_REAL_SDCARD), true)
+     LOCAL_CFLAGS += -DBOARD_HAS_NO_REAL_SDCARD
+ endif
+diff --git a/data.cpp b/data.cpp
+index 1134399..e1e37f3 100644
+--- a/data.cpp
++++ b/data.cpp
+@@ -787,6 +787,13 @@ void DataManager::SetDefaultValues()
+ 	mData.SetValue("tw_background_thread_running", "0");
+ 	mData.SetValue(TW_RESTORE_FILE_DATE, "0");
+ 	mPersist.SetValue("tw_military_time", "0");
++#ifdef TW_TOUCH_OFF_BY_DEFAULT
++	// A broken touchscreen can tap by itself. The keys work without it, see gui/keynav.cpp
++	LOGINFO("Touchscreen off by default, \"Use the touchscreen\" in the settings switches it on\n");
++	mPersist.SetValue("tw_use_touch", "0");
++#else
++	mPersist.SetValue("tw_use_touch", "1");
++#endif
+ 
+ #ifdef TW_INCLUDE_CRYPTO
+ 	mPersist.SetValue(TW_USE_SHA2, "1");
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 82f89b5..d839e88 100755
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -119,6 +119,7 @@ public:
+ 		key_status = KS_NONE;
+ 		state = AS_NO_ACTION;
+ 		x = y = 0;
++		finger_down = false;
+ 
+ #ifndef TW_NO_SCREEN_TIMEOUT
+ 		{
+@@ -164,6 +165,7 @@ private:
+ 	key_status_enum key_status;
+ 	action_state_enum state;
+ 	int x, y; // x and y coordinates of last touch
++	bool finger_down; // the touchscreen reports a finger, as opposed to a mouse button
+ 	struct timeval touchStart; // used to track time for long press / key repeat
+ 
+ 	void processHoldAndRepeat();
+@@ -182,6 +184,14 @@ bool InputHandler::processInput(int timeout_ms)
+ 	input_event ev;
+ 	int ret = ev_get(&ev, timeout_ms);
+ 
++	if (finger_down && DataManager::GetIntValue("tw_use_touch") == 0)
++	{
++		// Switched off while a finger was on the screen: this touch ends here, without a click
++		finger_down = false;
++		touch_status = TS_NONE;
++		state = AS_NO_ACTION;
++	}
++
+ 	if (ret < 0)
+ 	{
+ 		// This path means that we did not get any new touch data, but
+@@ -192,6 +202,12 @@ bool InputHandler::processInput(int timeout_ms)
+ 		return (ret != -2);  // -2 means no more events in the queue
+ 	}
+ 
++	// The touchscreen can be switched off in the settings. Then nothing that it sends counts: not a
++	// touch, and not the key codes that its driver sends along with one. So it presses nothing and
++	// does not keep the screen on. Keys and mice go on working, a click in progress is left alone.
++	if (ev_from_touchscreen() && DataManager::GetIntValue("tw_use_touch") == 0)
++		return true;
++
+ 	switch (ev.type)
+ 	{
+ 	case EV_ABS:
+@@ -272,6 +288,7 @@ void InputHandler::process_EV_ABS(input_event& ev)
+ {
+ 	x = ev.value >> 16;
+ 	y = ev.value & 0xFFFF;
++	finger_down = ev.code != 0;
+ 
+ 	if (ev.code == 0)
+ 	{
+diff --git a/gui/theme/common/languages/en.xml b/gui/theme/common/languages/en.xml
+index 0204f98..8171346 100755
+--- a/gui/theme/common/languages/en.xml
++++ b/gui/theme/common/languages/en.xml
+@@ -421,6 +421,7 @@
+ 		<string name="swipe_to_unlock">Swipe to Unlock</string>
+ 		<string name="swipe_unlock">   Unlock</string>
+ 		<string name="keynav_hold">Hold the power key</string>
++		<string name="use_touch_chk">Use the touchscreen</string>
+ 		<string name="fm_hdr">File Manager</string>
+ 		<string name="fm_sel_file">Select a File or Folder</string>
+ 		<string name="fm_type_folder">Folder</string>
+diff --git a/gui/theme/common/portrait.xml b/gui/theme/common/portrait.xml
+index 0d066ae..1de3282 100755
+--- a/gui/theme/common/portrait.xml
++++ b/gui/theme/common/portrait.xml
+@@ -3432,6 +3432,9 @@
+ 			<listbox style="scrolllist">
+ 				<placement x="%indent%" y="%row3a_y%" w="%content_width%" h="%listbox_settings_height%"/>
+ 				<icon selected="checkbox_true" unselected="checkbox_false"/>
++				<listitem name="{@use_touch_chk=Use the touchscreen}">
++					<data variable="tw_use_touch"/>
++				</listitem>
+ 				<listitem name="{@zip_sig_chk=Zip signature verification}">
+ 					<data variable="tw_signed_zip_verify"/>
+ 				</listitem>
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index 6b19107..f8fe880 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -120,6 +120,8 @@ struct ev {
+ 
+     struct position p, mt_p;
+     int down;
++    int positions;      // it has the axes of a touch, so its SYN_REPORT ends one
++    int touchscreen;    // what it sends is a touch, see ev_from_touchscreen()
+ };
+ 
+ static struct pollfd ev_fds[MAX_DEVICES];
+@@ -128,6 +130,7 @@ static unsigned ev_count = 0;
+ static struct timeval lastInputStat;
+ static time_t lastInputMTime;
+ static int has_mouse = 0;
++static int from_touchscreen = 0;
+ 
+ static inline int ABS(int x) {
+     return x<0?-x:x;
+@@ -369,6 +372,36 @@ int ev_has_mouse(void)
+ 	return has_mouse;
+ }
+ 
++// Does this device report positions, like a touchscreen or a touchpad? Keys and mice do not.
++static void check_touchscreen(struct ev *e)
++{
++	unsigned long axes[NBITS(ABS_MAX + 1)], keys[NBITS(KEY_MAX + 1)];
++	int fd = e->fd->fd;
++
++	e->positions = e->touchscreen = 0;
++	memset(axes, 0, sizeof(axes));
++	memset(keys, 0, sizeof(keys));
++	if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(axes)), axes) < 0)
++		return;
++	if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0)
++		memset(keys, 0, sizeof(keys));
++
++	int multi = test_bit(ABS_MT_POSITION_X, axes) && test_bit(ABS_MT_POSITION_Y, axes);
++	int single = test_bit(ABS_X, axes) && test_bit(ABS_Y, axes);
++	e->positions = multi || single || test_bit(ABS_MT_POSITION, axes);
++	// A joystick has ABS_X and ABS_Y too, but it does not say BTN_TOUCH
++	e->touchscreen = multi || (single && test_bit(BTN_TOUCH, keys));
++	if (e->touchscreen)
++		LOGI("Found touchscreen '%s'\n", e->deviceName);
++}
++
++// Did the event that ev_get() returned last come from a touchscreen? That is a touch, but also a
++// key code like BTN_TOUCH, which the driver sends along with a touch and which looks like any key.
++int ev_from_touchscreen(void)
++{
++	return from_touchscreen;
++}
++
+ int ev_init(void)
+ {
+     DIR *dir;
+@@ -391,8 +424,12 @@ int ev_init(void)
+             ev_fds[ev_count].events = POLLIN;
+             evs[ev_count].fd = &ev_fds[ev_count];
+ 
++            // This place in the table can have belonged to another device before
++            evs[ev_count].ignored = 0;
++
+             /* Load virtualkeys if there are any */
+             vk_init(&evs[ev_count]);
++            check_touchscreen(&evs[ev_count]);
+ 
+             if (!evs[ev_count].ignored)
+                 check_mouse(fd, evs[ev_count].deviceName);
+@@ -674,6 +711,12 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+         }
+     }
+ 
++    // The state below is one for all devices: two SYN_REPORTs in a row are the end of a touch. That
++    // of a key or a mouse says nothing about a touch, but a press would end a touch that is going on,
++    // and with that click on whatever the finger is on.
++    if (ev->type == EV_SYN && !e->positions)
++        return 1;
++
+     // Check if we should ignore the message
+     if (ev->code != ABS_MT_POSITION && (ev->type != EV_SYN || (ev->code != SYN_REPORT && ev->code != SYN_MT_REPORT)))
+     {
+@@ -814,6 +857,7 @@ static int report_lost_keys(struct input_event *ev)
+     memset(ev, 0, sizeof(*ev));
+     ev->type = EV_KEY;
+     ev->code = KEY_RESERVED;
++    from_touchscreen = 0;
+     return 0;
+ }
+ 
+@@ -851,8 +895,13 @@ int ev_get(struct input_event *ev, int timeout_ms)
+             if(ev_fds[n].revents & POLLIN) {
+                 r = read(ev_fds[n].fd, ev, sizeof(*ev));
+                 if(r == sizeof(*ev)) {
+-                    if (!vk_modify(&evs[n], ev))
++                    int was_sync = ev->type == EV_SYN;
++                    if (!vk_modify(&evs[n], ev)) {
++                        // What vk_modify() makes of a SYN_REPORT is a touch or its end, and so is
++                        // every EV_ABS that it passes on, whatever the device is
++                        from_touchscreen = evs[n].touchscreen || was_sync || ev->type == EV_ABS;
+                         return 0;
++                    }
+                 }
+             }
+         }
+diff --git a/minuitwrp/include/minuitwrp/minui.h b/minuitwrp/include/minuitwrp/minui.h
+index f364fe3..56ec10f 100644
+--- a/minuitwrp/include/minuitwrp/minui.h
++++ b/minuitwrp/include/minuitwrp/minui.h
+@@ -90,6 +90,7 @@ int ev_init(void);
+ void ev_exit(void);
+ int ev_get(struct input_event *ev, int timeout_ms);
+ int ev_has_mouse(void);
++int ev_from_touchscreen(void);
+ 
+ // Resources
+ 

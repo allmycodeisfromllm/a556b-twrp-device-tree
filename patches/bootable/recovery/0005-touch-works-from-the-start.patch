@@ -1,0 +1,44 @@
+TWRP for the SM-A556B: touch works from the start.
+
+The touch chip gets one of its supplies from the display. It sends nothing to the phone until
+this supply was switched off and on once while the chip itself was running. Until now that happened
+only when the user switched the screen off and on.
+
+TW_SCREEN_BLANK_ON_BOOT does this too early: Samsung's display driver can switch its supplies only
+5 seconds after it was loaded. So do it once more before the main menu, when the driver is ready.
+
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index c7f7145..82f89b5 100755
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -884,8 +884,30 @@ error:
+ #endif
+ }
+ 
++#ifdef TW_SCREEN_BLANK_ON_BOOT
++// The display driver of the SM-A556B takes over its power supplies 5 seconds after it was loaded.
++// The screen blank in gui_init() comes before that and switches no power at all. But the touch chip
++// gets one of its supplies from the display, and it sends nothing until that one was off and on.
++static void restart_display_power(void)
++{
++	const time_t driver_ready = 7; // seconds since the start of the kernel, one more than it needs
++	timespec now;
++
++	while (clock_gettime(CLOCK_BOOTTIME, &now) == 0 && now.tv_sec < driver_ready)
++		usleep(50000);
++	LOGINFO("Display power off and on once, the touch chip needs that\n");
++	blankTimer.blank();
++	usleep(500000);
++	blankTimer.resetTimerAndUnblank();
++}
++#endif
++
+ extern "C" int gui_start(void)
+ {
++#ifdef TW_SCREEN_BLANK_ON_BOOT
++	if (gGuiInitialized)
++		restart_display_power();
++#endif
+ 	return gui_startPage("main", 1, 0);
+ }
+ 

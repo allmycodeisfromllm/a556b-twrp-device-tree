@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Check a TWRP vendor_boot image against Samsung's original.
 
-    tools/verify.py STOCK_VENDOR_BOOT IMAGE
+    tools/verify.py STOCK_VENDOR_BOOT IMAGE [--modules FOLDER]
 
 Two questions are answered: is everything that Android uses still byte-identical
 to the original, and does the recovery contain what TWRP needs on this phone?
+
+With --modules the image may carry other kernel modules than Samsung's: exactly the
+.ko files of FOLDER, each in the place of Samsung's module of the same name. Everything
+else in the dlkm ramdisk still has to be Samsung's. If FOLDER has a SHA256SUMS file,
+the modules have to be the files it lists. Whether such modules fit the kernel is not
+checked here.
 """
 import argparse
 import hashlib
+import os
 import re
+import stat
 import struct
 import sys
 
@@ -48,11 +56,11 @@ class Report:
         self.lines = []
         self.ok = True
 
-    def check(self, name, problems, detail):
+    def check(self, name, problems, detail, notes=()):
         """One line per check: what is fine, or every problem below it."""
         self.ok = self.ok and not problems
         self.lines.append("FAIL  %s" % name if problems else "PASS  %-17s %s" % (name, detail))
-        self.lines += ["        - " + p for p in problems]
+        self.lines += ["        - " + p for p in problems] or ["          " + n for n in notes]
 
     def text(self):
         return "\n".join(self.lines + ["", "All checks passed." if self.ok else "At least one check FAILED."])
@@ -60,7 +68,63 @@ class Report:
 
 # ---------------------------------------------------------------- the image
 
-def check_image(report, stock, new, image_size):
+def listed_sums(text):
+    """{file name: sha256} of a SHA256SUMS file, read the way "sha256sum -c" reads it."""
+    listed = {}
+    for line in text.splitlines():
+        words = line.split(None, 1)
+        if len(words) == 2:
+            name = words[1].strip().lstrip("*")
+            listed[name[2:] if name.startswith("./") else name] = words[0].lower()
+    return listed
+
+
+def check_modules(report, stock, new, modules, sums):
+    """The dlkm ramdisk may differ from Samsung's in the given modules and in nothing else."""
+    old = imagelib.read_archive(imagelib.decompress(stock.fragment(DLKM).data))
+    cur = imagelib.read_archive(imagelib.decompress(new.fragment(DLKM).data))
+    problems, notes, seen = [], [], dict.fromkeys(modules, 0)
+    if sums is not None:
+        listed = listed_sums(sums)
+        problems += ["%s is not the file that SHA256SUMS lists" % name for name, data in sorted(modules.items())
+                     if listed.get(name) != hashlib.sha256(data).hexdigest()]
+        problems += ["SHA256SUMS lists %s, which is not in the folder" % name for name in sorted(listed)
+                     if name.endswith(".ko") and name not in modules]
+    if not modules:
+        problems.append("no modules given")
+    if [e.name for e in old] != [e.name for e in cur]:
+        problems.append("other files or another order than in stock")
+    for a, b in zip(old, cur) if not problems else ():
+        name = a.path[len("lib/modules/"):]
+        if not a.path.startswith("lib/modules/") or name not in modules or not stat.S_ISREG(a.fields[1]):
+            if a.raw != b.raw:
+                problems.append("/%s differs from stock" % a.path)
+            continue
+        seen[name] += 1
+        # The entry as it has to be stored: Samsung's own header and name with another size, then
+        # the module. Compared as bytes, because the kernel reads a header more strictly than Python.
+        module = modules[name]
+        head = len(a.raw) - (len(a.data) + 3) // 4 * 4
+        wanted = [a.raw[:54] + size % len(module) + a.raw[62:head] + module + bytes(-len(module) % 4)
+                  for size in (b"%08x", b"%08X")]
+        if a.fields[:6] + a.fields[7:] != b.fields[:6] + b.fields[7:]:
+            problems.append("/%s: mode, owner or time differ from stock" % a.path)
+        elif b.data != module:
+            problems.append("/%s is not the given module" % a.path)
+        elif b.raw not in wanted:
+            problems.append("/%s is stored in another way than Samsung's module" % a.path)
+        elif a.data == b.data:
+            problems.append("/%s is Samsung's module, nothing was replaced" % a.path)
+        notes.append("%-22s sha256 %s, Samsung's was %s" % (name, hashlib.sha256(b.data).hexdigest()[:16],
+                                                            hashlib.sha256(a.data).hexdigest()[:16]))
+    if not problems:
+        problems += ["/lib/modules/%s is in Samsung's dlkm ramdisk %d times, expected once" % (name, count)
+                     for name, count in sorted(seen.items()) if count != 1]
+    report.check("dlkm ramdisk", problems, "Samsung's archive of %d entries with %d other modules" % (len(old) - 1, len(notes)),
+                 notes)
+
+
+def check_image(report, stock, new, image_size, modules=None, sums=None):
     old_header, new_header = bytearray(stock.header), bytearray(new.header)
     old_header[24:28] = new_header[24:28] = b"\0\0\0\0"     # size of all ramdisks together
     report.check("header", [] if old_header == new_header and stock.page == new.page else ["differs from stock"],
@@ -71,6 +135,9 @@ def check_image(report, stock, new, image_size):
                  ", ".join(f.label for f in new.fragments))
     for kind in (PLATFORM, DLKM):
         a, b = stock.fragment(kind).data, new.fragment(kind).data
+        if kind == DLKM and modules is not None:
+            check_modules(report, stock, new, modules, sums)
+            continue
         report.check(imagelib.TYPE_NAMES[kind] + " ramdisk", [] if a == b else ["differs from stock"],
                      "%d bytes, identical to stock (sha256 %s)" % (len(a), hashlib.sha256(a).hexdigest()[:16]))
     for name, a, b in (("dtb", stock.dtb, new.dtb), ("bootconfig", stock.bootconfig, new.bootconfig)):
@@ -216,11 +283,27 @@ def check_touch(report, tree, platform):
 
 def check_without_touch(report, tree):
     parts = (("system/bin/recovery", b"keynav_hold", "was built without the patch for the keys"),
-             ("init.recovery.s5e8845.rc", b"/usb_control/usb_sl 0\n", "does not unlock USB keyboards"),
-             ("system/bin/postscreenblank.sh", b"echo 1,0 ", "does not stop the touch chip"),
-             ("system/bin/postscreenunblank.sh", b"echo 2,1 ", "does not start the touch chip"))
+             ("init.recovery.s5e8845.rc", b"/usb_control/usb_sl 0\n", "does not unlock USB keyboards"))
     problems = ["/%s %s" % (path, problem) for path, text, problem in parts if text not in content(tree, path)]
-    report.check("without touch", problems, "volume keys and USB keyboard; touch chip stops with the display")
+    report.check("without touch", problems, "volume keys and USB keyboard")
+
+
+def check_touch_switch(report, tree):
+    """The touch chip gets one supply from the display. It has to keep running while the display is
+    off, and it only starts to send after the display power went off and on once."""
+    check = b" 2>/dev/null > /sys/devices/platform/goodix_ts.0/esd_info\n"
+    parts = (("system/bin/recovery", b"Display power off and on once", "was built without the patch for touch from the start"),
+             ("system/bin/recovery", b"Touchscreen off by default", "was built with touch on from the start"),
+             ("system/lib64/libminuitwrp.so", b"Found touchscreen", "cannot tell the touchscreen from the keys"),
+             ("twres/portrait.xml", b'<data variable="tw_use_touch"/>', "has no box for the touchscreen in the settings"),
+             ("twres/languages/en.xml", b'<string name="use_touch_chk">', "has no text for the box in the settings"),
+             ("system/bin/postscreenblank.sh", b"echo 0" + check, "does not pause the check of the touch chip"),
+             ("system/bin/postscreenunblank.sh", b"echo 1" + check, "does not resume the check of the touch chip"))
+    problems = ["/%s %s" % (path, problem) for path, text, problem in parts if text not in content(tree, path)]
+    problems += ["/%s switches the touch chip off, and after that it sends nothing" % path
+                 for path in ("system/bin/postscreenblank.sh", "system/bin/postscreenunblank.sh")
+                 if b"/sys/class/sec/tsp/enabled" in content(tree, path)]
+    report.check("touch", problems, "off until it is switched on in the settings; the chip keeps running")
 
 
 def check_services(report, tree):
@@ -278,9 +361,12 @@ def check_libraries(report, tree):
     report.check("libraries", problems, "complete for %d programs and libraries" % len(programs))
 
 
-def check_recovery(report, stock, new):
-    recovery = imagelib.load_ramdisk(new.fragment(RECOVERY).data)
-    others = {f.label: imagelib.load_ramdisk(f.data) for f in stock.fragments if f.type != RECOVERY}
+def check_recovery(report, new):
+    packed = new.fragment(RECOVERY).data
+    recovery = imagelib.load_ramdisk(packed)    # refuses what the kernel would not unpack
+    report.check("recovery ramdisk", [] if recovery else ["is empty"],
+                 "%d bytes, %d files and folders (sha256 %s)" % (len(packed), len(recovery), hashlib.sha256(packed).hexdigest()[:16]))
+    others = {f.label: imagelib.load_ramdisk(f.data) for f in new.fragments if f.type != RECOVERY}
     check_overlap(report, recovery, others)
     check_needed(report, recovery)
     check_partitions(report, recovery)
@@ -288,35 +374,56 @@ def check_recovery(report, stock, new):
     check_usb(report, recovery)
     check_touch(report, recovery, others["platform"])
     check_without_touch(report, recovery)
+    check_touch_switch(report, recovery)
     check_data_format(report, recovery)
     check_services(report, recovery)
     check_libraries(report, recovery)
 
 
-def run(stock_image, image, stock_sha256=STOCK_SHA256):
+def run(stock_image, image, stock_sha256=STOCK_SHA256, modules=None, sums=None):
+    """modules: {file name: content} of kernel modules the image may carry instead of Samsung's,
+    sums: the text of their SHA256SUMS file."""
     report = Report()
     found = hashlib.sha256(stock_image).hexdigest()
     report.check("original", [] if found == stock_sha256 else ["this is not the vendor_boot of A556BXXSABYI1"],
                  "vendor_boot of A556BXXSABYI1")
     try:
         stock, new = imagelib.parse(stock_image), imagelib.parse(image)
-        check_image(report, stock, new, len(image))
-        check_recovery(report, stock, new)
+        check_image(report, stock, new, len(image), modules, sums)
+        check_recovery(report, new)
     except ImageError as e:
-        report.check("readable", [str(e)])
+        report.check("readable", [str(e)], "")
+    except (ValueError, LookupError, OverflowError, struct.error) as e:     # also text that is not UTF-8
+        report.check("readable", ["a file in the image is damaged (%r)" % e], "")
     return report
+
+
+def read_modules(folder):
+    """The .ko files of a folder and the text of its SHA256SUMS file, if there is one."""
+    modules, sums = {}, None
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".ko"):
+            with open(os.path.join(folder, name), "rb") as f:
+                modules[name] = f.read()
+    if os.path.isfile(os.path.join(folder, "SHA256SUMS")):
+        with open(os.path.join(folder, "SHA256SUMS")) as f:
+            sums = f.read()
+    return modules, sums
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stock", help="vendor_boot.img of the installed firmware")
     ap.add_argument("image", help="the image to check")
+    ap.add_argument("--modules", metavar="FOLDER", help="kernel modules the image carries instead of Samsung's")
     args = ap.parse_args()
+    if args.modules is not None and not os.path.isdir(args.modules):
+        ap.error("--modules: %r is not a folder" % args.modules)
     with open(args.stock, "rb") as f:
         stock = f.read()
     with open(args.image, "rb") as f:
         image = f.read()
-    report = run(stock, image)
+    report = run(stock, image, STOCK_SHA256, *(read_modules(args.modules) if args.modules is not None else ()))
     print(report.text())
     sys.exit(0 if report.ok else 1)
 
