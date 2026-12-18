@@ -5,7 +5,8 @@ Made for firmware **A556BXXSABYI1** (One UI 7, Android 15, bootloader binary A).
 **Status:** runs on a real phone. adb works there, and the menus work with the keys alone. The
 touchscreen does nothing until its box is ticked with the keys, and works after that. A USB keyboard
 works; that was tried with the [other USB modules](#with-other-usb-modules) installed. A zip went
-through with adb sideload, started with the keys. The SD card is not tested.
+through with adb sideload, started with the keys. Format Data worked too: Android started with the
+new `/data`. The SD card is not tested.
 
 Other TWRP images for this phone replace the whole `vendor_boot` partition. That partition
 also holds kernel modules for Android, and with modules from another firmware Android has no
